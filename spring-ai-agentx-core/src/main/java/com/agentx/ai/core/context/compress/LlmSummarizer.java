@@ -11,6 +11,7 @@ import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.StreamingChatModel;
 import org.springframework.ai.chat.prompt.Prompt;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 
@@ -23,6 +24,12 @@ import java.util.Locale;
 public class LlmSummarizer {
 
     private static final Logger log = LoggerFactory.getLogger(LlmSummarizer.class);
+
+    /**
+     * 摘要调用超时（秒）：上游流静默悬挂（连接不断、数据不来）时 HTTP 读超时可能兜不住，
+     * 必须在框架层设界——超时后走降级路径，不让整轮无限期卡死。
+     */
+    private static final Duration SUMMARY_TIMEOUT = Duration.ofSeconds(120);
 
     private final ChatModel chatModel;
 
@@ -56,9 +63,10 @@ public class LlmSummarizer {
                     new SystemMessage(systemPrompt),
                     new UserMessage(userPrompt)));
             // 优先走流式接口：规避非流式 RestClient 的读超时，并从末帧拿到 usage 计入成本；
-            // 不支持流式的模型回退到 call()（通用性兜底）
+            // 不支持流式的模型回退到 call()（通用性兜底）。
+            // timeout 设界防流悬挂：超时异常被 catch 转 null，走降级重建
             List<ChatResponse> chunks = (chatModel instanceof StreamingChatModel streamingModel)
-                    ? streamingModel.stream(prompt).collectList().block()
+                    ? streamingModel.stream(prompt).timeout(SUMMARY_TIMEOUT).collectList().block()
                     : List.of(chatModel.call(prompt));
             StringBuilder text = new StringBuilder();
             ChatResponse last = null;
