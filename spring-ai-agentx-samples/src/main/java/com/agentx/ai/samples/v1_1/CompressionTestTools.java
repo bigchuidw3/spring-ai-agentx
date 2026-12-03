@@ -13,7 +13,7 @@ import org.springframework.ai.tool.annotation.ToolParam;
 public class CompressionTestTools {
 
     /**
-     * 小响应（约 30-50 字符）— 用于累积触发 L1/L4/L6，但不触发 L2/L3/L5。
+     * 小响应（约 30-50 字符）— 用于累积触发 L1/L5，但不触发 L2/L3/L4。
      */
     @Tool(description = "查询指定城市的当前天气，返回简短信息")
     public String getWeather(@ToolParam(description = "城市名称") String city) {
@@ -31,7 +31,7 @@ public class CompressionTestTools {
     }
 
     /**
-     * 大响应（约 3000 字符）— 用于触发 L2/L3/L5 单条大消息 offload。
+     * 大响应（约 3000 字符）— 用于触发 L2/L3/L4 单条大消息 offload。
      */
     @Tool(description = "读取一份长文档的完整内容（用于测试大消息压缩）")
     public String readLargeDocument(
@@ -56,7 +56,7 @@ public class CompressionTestTools {
     }
 
     /**
-     * 中等响应（约 200-400 字符）— 用于在 L5/L6 测试中累积。
+     * 中等响应（约 200-400 字符）— 用于在 L5 测试中累积。
      */
     @Tool(description = "查询城市的详细介绍（景点、美食、文化）")
     public String getCityDetail(@ToolParam(description = "城市名称") String city) {

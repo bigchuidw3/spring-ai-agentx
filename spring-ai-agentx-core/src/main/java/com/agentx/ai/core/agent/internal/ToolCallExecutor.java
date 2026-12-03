@@ -1,5 +1,6 @@
 package com.agentx.ai.core.agent.internal;
 
+import com.agentx.ai.core.context.TokenEstimator;
 import com.agentx.ai.core.context.compress.OffloadStore;
 import com.agentx.ai.core.hook.HookManager;
 import com.agentx.ai.core.hook.AfterToolExecutionEvent;
@@ -64,17 +65,17 @@ public class ToolCallExecutor {
     private final String askUserToolName;
     private final HookManager hookManager;
     private final OffloadStore offloadStore;
-    private final int toolResultEvictionChars;
+    private final int toolResultEvictionTokens;
 
     public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
                             String askUserToolName, HookManager hookManager,
-                            OffloadStore offloadStore, int toolResultEvictionChars) {
+                            OffloadStore offloadStore, int toolResultEvictionTokens) {
         this.toolMap = toolMap;
         this.objectMapper = objectMapper;
         this.askUserToolName = askUserToolName;
         this.hookManager = hookManager;
         this.offloadStore = offloadStore;
-        this.toolResultEvictionChars = toolResultEvictionChars;
+        this.toolResultEvictionTokens = toolResultEvictionTokens;
     }
 
     /**
@@ -171,8 +172,8 @@ public class ToolCallExecutor {
      */
     private String evictIfNeeded(String toolName, String toolCallId, String rawResult,
                                  RunnableParams params, AgentRuntimeContext runtimeCtx) {
-        if (toolResultEvictionChars <= 0 || EVICTION_EXCLUDED_TOOLS.contains(toolName)
-                || rawResult == null || rawResult.length() <= toolResultEvictionChars) {
+        if (toolResultEvictionTokens <= 0 || EVICTION_EXCLUDED_TOOLS.contains(toolName)
+                || rawResult == null || TokenEstimator.estimateTokens(rawResult) <= toolResultEvictionTokens) {
             return rawResult;
         }
         int total = rawResult.length();

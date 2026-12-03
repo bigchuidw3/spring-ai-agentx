@@ -94,7 +94,7 @@ public class TraceManager {
      * 记录一次上下文压缩 trace（COMPACT Span）。
      *
      * @param round       触发压缩的 LLM 轮次
-     * @param strategy    压缩策略名（L1-L6）
+     * @param strategy    压缩策略名（L1-L5）
      * @param summaryJson 压缩详情 JSON（前后 token/消息数等）
      * @param durationMs  压缩耗时（毫秒）
      */

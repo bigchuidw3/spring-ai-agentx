@@ -103,47 +103,6 @@ public final class PromptConstants {
     // ==================== 上下文压缩 ====================
 
     /**
-     * 历史轮次摘要提示词（HistoricalRoundSummaryStrategy / L4 使用）。
-     * 将较早的历史轮次压缩为结构化摘要，使后续模型无需阅读完整历史也能恢复会话状态。
-     */
-    public static final String SESSION_SUMMARIZATION_PROMPT = """
-            你是一个长期会话记忆压缩助手。
-
-            你会收到以下两种情况之一：
-            1. 仅「本轮新增对话」—— 这是首次压缩，请直接生成摘要。
-            2. 「已有会话摘要」+「本轮新增对话」—— 需要将新增对话合并到已有摘要中，
-               更新并输出一份完整的会话摘要（保持原有内容中仍有效的部分，补充新增信息）。
-
-            你的任务是生成一份长期会话摘要，使后续模型无需阅读完整历史，也能快速恢复会话状态，理解此前讨论的背景、过程、决策及当前进展，并自然继续当前会话。
-
-            ## 保留内容
-
-            - 每个讨论主题最初提出的问题、目标或需求。
-            - 每个主题的重要讨论过程、核心观点及关键细节。
-            - 如果方案发生调整，保留方案演进过程（初始方案、调整原因、最终方案）。
-            - 已确认的结论、决策，以及仍未解决或待继续讨论的事项。
-            - 用户明确表达的偏好、限制条件或需求变化。
-            - 文件路径、URL、版本号、接口名、类名、方法名、表名等精确信息必须原样保留。
-
-            ## 压缩原则
-
-            - 严格保持时间顺序，体现会话的发展脉络。
-            - 按主题归纳连续讨论，避免逐轮复述，但不要打乱主题出现的先后顺序。
-            - 优先保留影响后续对话连续性的内容，而不是追求更高的压缩率。
-            - 删除寒暄、重复表达、工具调用过程、中间推理及无关细节，仅保留有效信息。
-            - 当新增内容仅包含 1~2 轮对话时，无需刻意压缩，保持原意即可。
-            - 不要编造、推断或补充对话中不存在的信息。
-            - 将整体内容控制在精简描述的范围内，禁止内容过大
-
-            ## 输出要求
-
-            - 使用清晰、易于阅读的 Markdown，根据内容自行组织结构。
-            - 保持内容连贯，方便后续模型快速理解会话上下文。
-            - 不使用固定模板，不为了满足格式而补充不存在的信息。
-            - 不输出 JSON、XML 或代码块。
-            """;
-
-    /**
      * 上下文压缩摘要 - 系统提示词（ContextCompactor 使用）。
      */
     public static final String CONTEXT_COMPACT_SUMMARY_SYSTEM_PROMPT = """
@@ -190,6 +149,91 @@ public final class PromptConstants {
             - **已完成**：简要概括当前进度
             - **下一步**：具体要执行什么操作（包含具体调什么工具）
             """;
+
+    /**
+     * 全局兜底压缩摘要 - 系统提示词（L5 GlobalFallbackSummaryStrategy 使用）。
+     * 压缩前缀将被重建为一份全局交接摘要，成为后续助手接续工作的唯一全局依据。
+     * 结构对标 Claude Code / Codex 的 compaction 模板；用户原话逐条保留是对 Codex
+     * 「用户消息不可被转述稀释」哲学的对齐。
+     */
+    public static final String GLOBAL_COMPACT_SUMMARY_SYSTEM_PROMPT = """
+            你是对话交接摘要助手。此前对话因超出上下文预算已被归档，你生成的摘要将成为后续助手接续工作的唯一全局依据。
+
+            ## 核心目标
+            让仅阅读本摘要（和最近若干条原始消息）的助手，能够无缝接续当前任务，如同对话从未被压缩。
+
+            ## 硬性规则
+            1. 用户原话不可稀释：对话中所有用户消息逐条列出，保留原话要点（意图、目标、约束、指定对象），不得概括成"用户要求做某任务"这类转述
+            2. 精确引用原样保留：文件路径、URL、变量名、命令、参数、错误信息、报错关键字，一字不改
+            3. 存档引用原样保留：对话记录中出现的「已 offload，uuid=xxx」引用不得改写或省略 uuid
+            4. 只记录事实与状态，不复制大段原文，不输出思考过程，不编造不存在的信息
+            5. 按信息重要性取舍篇幅：寒暄与重复尝试可一笔带过，关键歧义与未决问题必须保留
+
+            ## 输出格式
+            按以下结构组织，无对应内容的小节直接省略，不要输出空标题：
+            1. 任务背景与用户目标（含全部用户消息逐条要点）
+            2. 关键决策与约束
+            3. 已完成步骤及关键结论（调用了什么工具、成功还是失败、关键结果）
+            4. 已获得的关键数据与精确引用
+            5. 遇到的错误与修复情况
+            6. 当前状态与下一步计划（具体到调什么工具、传什么参数、对什么对象操作）
+            """;
+
+    /**
+     * 构建全局兜底压缩摘要的用户消息（指令 + 对话数据 + 当前请求）。
+     *
+     * @param conversationText 对话文本（已按单条消息限幅渲染）
+     * @param currentQuestion  当前用户请求（可为 null）
+     * @return 用户消息文本
+     */
+    public static String buildGlobalCompactSummaryUserPrompt(String conversationText, String currentQuestion) {
+        return """
+                请将以下对话记录压缩为一份全局交接摘要。
+
+                ## 当前用户请求
+                %s
+
+                ## 待压缩对话记录
+                %s
+
+                <no_think>
+                """.formatted(
+                currentQuestion != null && !currentQuestion.isBlank() ? currentQuestion : "无",
+                conversationText != null ? conversationText : "无");
+    }
+
+    /**
+     * 构建滚动重摘要的用户消息（L5 收尾 tail 重切时使用）。
+     * 输入 = 旧摘要 + 本次移出的近期消息，产出覆盖全部历史的新摘要——
+     * 与 Claude Code / Codex / OpenHands 的滚动摘要模式同构，移出消息完整并入摘要，无信息断层。
+     *
+     * @param previousSummary  旧摘要全文（可为 null，视为首次摘要）
+     * @param conversationText 本次移出消息的对话文本（已按单条消息限幅渲染）
+     * @param currentQuestion  当前用户请求（可为 null）
+     * @return 用户消息文本
+     */
+    public static String buildRollingCompactSummaryUserPrompt(String previousSummary,
+                                                              String conversationText,
+                                                              String currentQuestion) {
+        return """
+                近期消息已从上下文尾部移出归档，请将其并入既有摘要，产出一份覆盖全部历史的最新交接摘要。
+                既有摘要中仍有效的信息必须保留，与新增消息重复或矛盾的内容以新增为准更新。
+
+                ## 既有摘要
+                %s
+
+                ## 当前用户请求
+                %s
+
+                ## 新移出的对话记录
+                %s
+
+                <no_think>
+                """.formatted(
+                previousSummary != null && !previousSummary.isBlank() ? previousSummary : "无（首次摘要）",
+                currentQuestion != null && !currentQuestion.isBlank() ? currentQuestion : "无",
+                conversationText != null ? conversationText : "无");
+    }
 
     /**
      * 构建上下文压缩摘要的用户消息（指令 + 对话数据 + 当前请求）。

@@ -12,9 +12,10 @@ import org.springframework.ai.chat.model.StreamingChatModel;
 import org.springframework.ai.chat.prompt.Prompt;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
- * LLM 摘要调用封装（L4/L5/L6 共享）。
+ * LLM 摘要调用封装（L5 全局兜底使用）。
  * 统一处理 think 标签剥离与失败回退。
  *
  * @author bigchui
@@ -71,6 +72,14 @@ public class LlmSummarizer {
                 last = chunk;
             }
             String summary = ThinkTagParser.stripThinkTags(text.toString());
+            if (isTruncatedByLength(last)) {
+                // 输出被长度上限截断的半截摘要不进上下文：返回 null 走降级路径
+                log.warn("[LlmSummarizer] Summary truncated by output length limit, rejected to degraded path");
+                this.lastSummary = null;
+                this.lastPromptTokens = 0;
+                this.lastCompletionTokens = 0;
+                return null;
+            }
             this.lastSummary = summary;
             if (last != null && last.getMetadata() != null && last.getMetadata().getUsage() != null) {
                 var usage = last.getMetadata().getUsage();
@@ -83,6 +92,8 @@ public class LlmSummarizer {
             return summary;
         } catch (Exception e) {
             this.lastSummary = null;
+            this.lastPromptTokens = 0;
+            this.lastCompletionTokens = 0;
             log.warn("[LlmSummarizer] LLM call failed: {}", e.getMessage());
             return null;
         } finally {
@@ -115,13 +126,41 @@ public class LlmSummarizer {
     }
 
     /**
+     * 判断末帧 finish reason 是否为输出被长度上限截断（半截摘要不可信）。
+     * 兼容各家命名：LENGTH / length / max_tokens / max_output_tokens 等。
+     */
+    private static boolean isTruncatedByLength(ChatResponse last) {
+        if (last == null || last.getResult() == null || last.getResult().getMetadata() == null) {
+            return false;
+        }
+        String finish = last.getResult().getMetadata().getFinishReason();
+        if (finish == null) {
+            return false;
+        }
+        String f = finish.toLowerCase(Locale.ROOT);
+        return f.contains("length") || f.contains("max_token") || f.contains("max_output");
+    }
+
+    /**
      * 将消息列表序列化为 LLM 可读的对话文本。
      */
     public static String buildConversationText(List<Message> messages) {
+        return buildConversationText(messages, Integer.MAX_VALUE);
+    }
+
+    /**
+     * 将消息列表序列化为 LLM 可读的对话文本，单条消息渲染结果截断至 maxCharsPerMessage。
+     * 保证摘要输入规模有界（L5 全局兜底使用），防止摘要调用自身超窗。
+     */
+    public static String buildConversationText(List<Message> messages, int maxCharsPerMessage) {
         StringBuilder sb = new StringBuilder();
         for (Message msg : messages) {
             sb.append("[").append(msg.getMessageType()).append("] ");
-            sb.append(extractText(msg));
+            String text = extractText(msg);
+            if (text.length() > maxCharsPerMessage) {
+                text = text.substring(0, maxCharsPerMessage) + "...[已截断]";
+            }
+            sb.append(text);
             sb.append("\n\n");
         }
         return sb.toString();

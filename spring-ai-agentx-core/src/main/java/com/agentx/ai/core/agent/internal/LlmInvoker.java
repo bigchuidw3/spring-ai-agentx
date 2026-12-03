@@ -153,6 +153,35 @@ public class LlmInvoker {
     }
 
     /**
+     * 判断异常是否为上下文超限类错误（400 prompt too long / context_length_exceeded）。
+     * 此类错误重试必然复现，调用方应在重试前强制执行一次上下文压缩。
+     */
+    public static boolean isContextLengthError(Throwable err) {
+        Throwable current = err;
+        while (current != null) {
+            if (containsContextLengthSignal(current.getMessage())
+                    || containsContextLengthSignal(extractHttpResponseBody(current))) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static boolean containsContextLengthSignal(String text) {
+        if (text == null) {
+            return false;
+        }
+        String lower = text.toLowerCase();
+        return lower.contains("context_length_exceeded")
+                || lower.contains("context length")
+                || lower.contains("prompt is too long")
+                || lower.contains("maximum context length")
+                || lower.contains("input length exceeds")
+                || lower.contains("reduce the length");
+    }
+
+    /**
      * 获取最近一次请求的完整入参 JSON。流失败时 advisor context 可能尚未写入，
      * 从 RequestLoggingAdvisor 直接读取（请求发出前已写入）。
      */

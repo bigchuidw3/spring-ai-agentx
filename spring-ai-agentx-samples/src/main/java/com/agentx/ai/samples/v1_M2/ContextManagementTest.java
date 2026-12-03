@@ -40,7 +40,7 @@ public class ContextManagementTest {
     /**
      * 场景 1: 默认上下文压缩配置。
      * <p>
-     * 使用 ContextPolicy.defaults()（msgThreshold=100，tokenThreshold=90000，lastKeep=50），
+     * 使用 ContextPolicy.defaults()（msgThreshold=100，token 门禁 ≈ 128K × 0.7 = 89600，lastKeep=50），
      * 配合多轮工具调用任务，观察压缩效果。
      */
     static void testDefaultPolicy(ChatModel chatModel) {
@@ -78,7 +78,7 @@ public class ContextManagementTest {
                 .tools(BashTool.create())
                 .contextPolicy(ContextPolicy.builder()
                         .msgThreshold(20)                 // 消息数达到 20 也会触发总闸门
-                        .tokenThreshold(5000)             // token 总量达到 5000 也会触发压缩
+                        .contextWindowTokens(7_000)       // token 门禁 ≈ 7000 × 0.7 = 4900，达到也触发压缩
                         .lastKeep(20)                     // 最近 20 条消息受保护
                         .largePayloadTokens(500)          // 内容超过 ~500 token 进入 offload 候选
                         .build())

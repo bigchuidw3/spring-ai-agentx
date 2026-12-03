@@ -1,5 +1,7 @@
 package com.agentx.ai.core.context;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -7,19 +9,21 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.tool.definition.ToolDefinition;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Token 估算工具（无外部 tokenizer 依赖的轻量近似）。
  * <p>
  * 实际 token 数只能在调用返回后从 usage 拿到，而压缩在调用前触发，只能估算。
- * 为「宁可早点压缩、不要等超了再压缩」，估算故意偏保守（偏高）：
- * <ul>
- *   <li>英文/ASCII：约 3 字符 = 1 token（实际约 4）</li>
- *   <li>中文/CJK：约 1 字符 = 1 token（实际约 1~1.5 字符 = 1 token）</li>
- * </ul>
- * 即估算值通常 ≥ 实际值，保证压缩触发时真实上下文尚未超窗口。
+ * 系数在官方 prose 口径（DeepSeek：1 中文字符 ≈ 0.6 token、1 英文字符 ≈ 0.3 token）基础上
+ * 取偏严值（0.7 / 3.0 字符/token）：压缩链面对的内容以工具结果（代码/JSON/日志）为主，
+ * 真实分词密度高于 prose；每条消息固定开销与 agentscope 对齐。
+ * 估算略低于真实值时可被校准偏差一次性补齐（自愈）；系统性高估反而会让门禁
+ * 永久性提前压缩（偏差只增不减，负向补偿不了），因此系数不刻意偏高、只做密度修正。
  *
  * @author bigchui
  *
@@ -29,22 +33,24 @@ public final class TokenEstimator {
     private static final Logger log = LoggerFactory.getLogger(TokenEstimator.class);
 
     /**
-     * 英文估算比率：约 3 字符 = 1 token（宁高估勿低估）
+     * 英文估算比率：约 3.0 字符 = 1 token（DeepSeek 官方 prose 口径为 3.3，
+     * 但压缩链面对的内容以工具结果为主——代码/JSON/日志的真实分词密度高于 prose，取偏严值）
      */
     private static final double CHARS_PER_TOKEN_EN = 3.0;
     /**
-     * 中文估算比率：约 1 字符 = 1 token（宁高估勿低估）
+     * 中文估算比率：约 1.43 字符 = 1 token（官方 prose 口径为 0.6 token/字，
+     * 混合日志/界面文案等场景实测偏高，取 0.7 token/字偏严值）
      */
-    private static final double CHARS_PER_TOKEN_CJK = 1.0;
+    private static final double CHARS_PER_TOKEN_CJK = 1.0 / 0.7;
     /**
-     * 全局安全系数：补偿 tools 工具定义 schema、chat template special tokens 等
-     * 未计入消息文本的 token 开销，确保估算值 ≥ 实际值（宁可提前压缩，不让上下文超窗）。
+     * 每条消息的固定开销（role 标记、JSON 字段名、换行等，对齐 agentscope 的 12）。
      */
-    private static final double SAFETY_FACTOR = 1.2;
+    private static final int PER_MESSAGE_OVERHEAD = 12;
+
     /**
-     * 每条消息的固定开销（role 标记、换行等 special tokens 近似）。
+     * assistant 消息 metadata 中思考链字段的兼容 key（框架命名与 DeepSeek 原生命名）。
      */
-    private static final int PER_MESSAGE_OVERHEAD = 4;
+    private static final List<String> REASONING_KEYS = List.of("reasoningContent", "reasoning_content");
 
     private TokenEstimator() {
     }
@@ -93,9 +99,39 @@ public final class TokenEstimator {
         return tokensFromCounts(counts[0], counts[1]);
     }
 
+    private static final ObjectMapper SCHEMA_MAPPER = new ObjectMapper();
+
+    /**
+     * 估算单个工具定义的 schema token 开销（wire 格式：name/description/inputSchema
+     * 组装为 JSON 后整体估算，字段名包装自然计入）。
+     * inputSchema 解析失败时退化为文本拼接 + 16 包装开销。
+     */
+    public static int estimateToolSchema(ToolDefinition def) {
+        try {
+            Map<String, Object> wire = new LinkedHashMap<>();
+            wire.put("type", "function");
+            wire.put("name", def.name());
+            wire.put("description", def.description());
+            wire.put("parameters", SCHEMA_MAPPER.readValue(def.inputSchema(),
+                    new TypeReference<Map<String, Object>>() {
+                    }));
+            return estimateTokens(SCHEMA_MAPPER.writeValueAsString(wire));
+        } catch (Exception e) {
+            String text = def.name() + "\n" + stringOrEmpty(def.description())
+                    + "\n" + stringOrEmpty(def.inputSchema());
+            // 16 = wire 格式包装的每工具固定开销（序列化失败时的兜底口径）
+            return 16 + estimateTokens(text);
+        }
+    }
+
+    private static String stringOrEmpty(String s) {
+        return s != null ? s : "";
+    }
+
     private static int tokensFromCounts(int cjkCount, int nonCjkCount) {
-        // 向上取整 + 全局安全系数，避免截断导致低估
-        return (int) Math.ceil((cjkCount / CHARS_PER_TOKEN_CJK + nonCjkCount / CHARS_PER_TOKEN_EN) * SAFETY_FACTOR);
+        // 向上取整，无全局安全系数：略低估由 usage 校准偏差一次性补齐（自愈），
+        // 系统性高估无法补偿（偏差只增不减），会让门禁永久性提前压缩
+        return (int) Math.ceil(cjkCount / CHARS_PER_TOKEN_CJK + nonCjkCount / CHARS_PER_TOKEN_EN);
     }
 
     /**
@@ -120,6 +156,17 @@ public final class TokenEstimator {
             int[] c = count(am.getText());
             cjk += c[0];
             nonCjk += c[1];
+            // 思考链（reasoning）：DeepSeek 等思考模型把 reasoning_content 随 assistant 历史回传 API，
+            // 属于真实请求压力的一部分，必须计入估算（每轮累积，漏算会让门禁系统性低估且偏差逐轮放大）
+            for (String key : REASONING_KEYS) {
+                Object rc = am.getMetadata() != null ? am.getMetadata().get(key) : null;
+                if (rc instanceof String s && !s.isEmpty()) {
+                    int[] cr = count(s);
+                    cjk += cr[0];
+                    nonCjk += cr[1];
+                    break;
+                }
+            }
             if (am.getToolCalls() != null) {
                 for (AssistantMessage.ToolCall tc : am.getToolCalls()) {
                     int[] cn = count(tc.name());

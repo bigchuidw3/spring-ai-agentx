@@ -200,7 +200,7 @@ public class TraceStore {
     /**
      * 同步写入一条上下文压缩 Span（COMPACT）。失败仅打日志，不抛异常。
      *
-     * @param strategy    压缩策略名（L1-L6）
+     * @param strategy    压缩策略名（L1-L5）
      * @param summaryJson 压缩详情 JSON（前后 token/消息数等）
      */
     public long saveCompaction(long sessionId, String conversationId, String userId, String agentKey,

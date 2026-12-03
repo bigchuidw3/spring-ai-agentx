@@ -37,8 +37,16 @@ build/
 .codex
 **/.codex
 
+### AI agent workspace ###
+.workbuddy
+**/.workbuddy
+
 ### Secrets ###
 **/secrets.properties
+
+### macOS ###
+.DS_Store
+**/.DS_Store
 
 ### Sandbox snapshots / workspaces ###
 agentx-snapshots/

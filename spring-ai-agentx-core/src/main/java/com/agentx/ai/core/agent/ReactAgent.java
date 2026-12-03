@@ -3,6 +3,8 @@ package com.agentx.ai.core.agent;
 import com.agentx.ai.core.context.ContextCompactor;
 import com.agentx.ai.core.hook.ContextCompactionHook;
 import com.agentx.ai.core.context.ContextPolicy;
+import com.agentx.ai.core.context.ContextPressure;
+import com.agentx.ai.core.context.TokenEstimator;
 import com.agentx.ai.core.context.compress.CompressionStrategy;
 import com.agentx.ai.core.context.compress.LlmSummarizer;
 import com.agentx.ai.core.context.compress.NoOpOffloadStore;
@@ -11,9 +13,8 @@ import com.agentx.ai.core.context.compress.SessionBackedOffloadStore;
 import com.agentx.ai.core.context.compress.strategy.HistoricalToolListStrategy;
 import com.agentx.ai.core.context.compress.strategy.LargeMsgOffloadWithKeepStrategy;
 import com.agentx.ai.core.context.compress.strategy.LargeMsgOffloadNoKeepStrategy;
-import com.agentx.ai.core.context.compress.strategy.HistoricalRoundSummaryStrategy;
 import com.agentx.ai.core.context.compress.strategy.CurrentRoundLargeMsgStrategy;
-import com.agentx.ai.core.context.compress.strategy.CurrentRoundOverallStrategy;
+import com.agentx.ai.core.context.compress.strategy.GlobalFallbackSummaryStrategy;
 import com.agentx.ai.core.advisors.PauseAdvisor;
 import com.agentx.ai.core.advisors.RequestLoggingAdvisor;
 import com.agentx.ai.core.agent.internal.AgentLoopExecutor;
@@ -268,8 +269,8 @@ public class ReactAgent {
                 .advisors(advisors)
                 .observationRegistry(observationRegistry)
                 .offloadStore(offloadStore)
-                .toolResultEvictionChars(this.contextPolicy != null
-                        ? this.contextPolicy.toolResultEvictionChars() : 0);
+                .toolResultEvictionTokens(this.contextPolicy != null
+                        ? this.contextPolicy.toolResultEvictionTokens() : 0);
 
         // 上下文压缩（可选，按需引入 ContextCompactionHook）
         if (this.contextPolicy != null) {
@@ -278,15 +279,19 @@ public class ReactAgent {
             chain.add(new HistoricalToolListStrategy());
             chain.add(new LargeMsgOffloadWithKeepStrategy());
             chain.add(new LargeMsgOffloadNoKeepStrategy());
-            chain.add(new HistoricalRoundSummaryStrategy(summarizer));
-            chain.add(new CurrentRoundLargeMsgStrategy(summarizer));
-            chain.add(new CurrentRoundOverallStrategy(summarizer));
+            chain.add(new CurrentRoundLargeMsgStrategy());
+            chain.add(new GlobalFallbackSummaryStrategy(summarizer));
+            // 全口径压力估算：工具 schema 是每轮固定开销，计入门禁（懒计算 + 缓存；
+            // deferred 工具取全量注册表，作为 active 子集的保守上界）
+            ContextPressure pressure = new ContextPressure(this::estimateSchemaTokens);
             ContextCompactor compactor = new ContextCompactor(
                     this.contextPolicy, this.chatModel,
                     offloadStore, sessionMessageStore,
-                    chain, summarizer, this.agentKey, this.tracer);
+                    chain, summarizer, this.agentKey, this.tracer, pressure);
             // 压缩 Hook 置列表首部（priority=Integer.MAX_VALUE 已确保最先执行）
             allHooks.add(0, new ContextCompactionHook(compactor));
+            // 传给执行器：LLM 上下文超限错误重试前强制压缩（绕过外层门禁）
+            executorBuilder.contextCompactor(compactor);
         }
 
         // 沙箱（可选，按需引入 SandboxHook）
@@ -322,6 +327,23 @@ public class ReactAgent {
         }
 
         return executorBuilder.build();
+    }
+
+    /**
+     * 估算工具 schema 的静态 token 开销（常驻工具 + deferred 全量注册表作保守上界），
+     * 单工具估算逻辑见 {@link TokenEstimator#estimateToolSchema}。
+     * 供 ContextPressure 作为静态开销计入压缩门禁。
+     */
+    private int estimateSchemaTokens() {
+        List<ToolCallback> all = new ArrayList<>(tools != null ? tools : List.of());
+        if (deferredToolRegistry != null) {
+            all.addAll(deferredToolRegistry.getAllDeferredTools().values());
+        }
+        int tokens = 0;
+        for (ToolCallback tool : all) {
+            tokens += TokenEstimator.estimateToolSchema(tool.getToolDefinition());
+        }
+        return tokens;
     }
 
     /**
@@ -941,9 +963,9 @@ public class ReactAgent {
          * // 默认配置
          * .contextPolicy(ContextPolicy.defaults())
          *
-         * // 自定义配置
+         * // 自定义配置（32K 窗口模型，阈值按窗口比例自动派生）
          * .contextPolicy(ContextPolicy.builder()
-         *     .tokenThreshold(30000)
+         *     .contextWindowTokens(32_768)
          *     .lastKeep(80)
          *     .build())
          * }</pre>

@@ -3,6 +3,8 @@ package com.agentx.ai.core.agent.internal;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.agentx.ai.core.exception.AgentErrorCode;
 import com.agentx.ai.core.exception.AgentException;
+import com.agentx.ai.core.context.ContextCompactor;
+import com.agentx.ai.core.context.ContextOverflowException;
 import com.agentx.ai.core.context.compress.OffloadStore;
 import com.agentx.ai.core.interrupt.PauseStateStore;
 import com.agentx.ai.core.interrupt.SafePoint;
@@ -48,7 +50,9 @@ import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.lang.Nullable;
 import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks.EmitResult;
 import reactor.core.publisher.Sinks;
@@ -87,6 +91,10 @@ public class AgentLoopExecutor {
     private final ThinkingModeProcessor thinkingModeProcessor;
     private final ToolCallExecutor toolCallExecutor;
     private final LlmInvoker llmInvoker;
+    /**
+     * 上下文压缩器（可选）。LLM 返回上下文超限错误时，重试前强制执行一次压缩（绕过外层门禁）。
+     */
+    private final ContextCompactor contextCompactor;
     /**
      * 会话/Trace/暂停状态的持久化入口，集中所有落库副作用。
      */
@@ -143,6 +151,7 @@ public class AgentLoopExecutor {
         this.llmInvoker = new LlmInvoker(builder.chatClient, builder.chatModel,
                 builder.maxRetries, advisors, alwaysLoadTools,
                 builder.deferredToolRegistry, deferredToolSession, builder.observationRegistry);
+        this.contextCompactor = builder.contextCompactor;
 
         // 记忆注入器（对话开始时加载）
         this.memoryInjector = new MemoryInjector(builder.longTermMemoryManager);
@@ -167,7 +176,7 @@ public class AgentLoopExecutor {
 
         // 工具调用执行器
         this.toolCallExecutor = new ToolCallExecutor(toolMap, new ObjectMapper(),
-                builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionChars);
+                builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionTokens);
     }
 
     public static Builder builder() {
@@ -193,13 +202,14 @@ public class AgentLoopExecutor {
         private List<AgentHook> hooks;
         private ThinkingMode thinkingMode = ThinkingMode.DISABLED;
         private int maxRetries = 3;
+        private ContextCompactor contextCompactor;
         private DeferredToolRegistry deferredToolRegistry;
         private List<Advisor> advisors;
         private TraceStore traceStore;
         private PauseStateStore stateStore;
         private ObservationRegistry observationRegistry;
         private OffloadStore offloadStore;
-        private int toolResultEvictionChars;
+        private int toolResultEvictionTokens;
 
         public Builder chatClient(ChatClient v) {
             this.chatClient = v;
@@ -256,8 +266,8 @@ public class AgentLoopExecutor {
             return this;
         }
 
-        public Builder toolResultEvictionChars(int v) {
-            this.toolResultEvictionChars = v;
+        public Builder toolResultEvictionTokens(int v) {
+            this.toolResultEvictionTokens = v;
             return this;
         }
 
@@ -303,6 +313,11 @@ public class AgentLoopExecutor {
 
         public Builder maxRetries(int v) {
             this.maxRetries = v;
+            return this;
+        }
+
+        public Builder contextCompactor(ContextCompactor v) {
+            this.contextCompactor = v;
             return this;
         }
 
@@ -790,6 +805,30 @@ public class AgentLoopExecutor {
     private Disposable scheduleRound(List<Message> messages, Sinks.Many<AgentStreamEvent> sink,
                                      AtomicLong roundCounter, RunnableParams params,
                                      AgentRuntimeContext execCtx, String query, int retryAttempt) {
+        // 流式入口可能被响应式调用方（如 WebFlux 的 Netty event loop）直接触发，
+        // 该类线程禁止阻塞，而首轮压缩（Hook → L5 摘要 block）必须同步完成：
+        // 整轮调度挪到 boundedElastic，真实流订阅的 disposable 由 doScheduleRound 体内
+        // 注册到 taskManager（中断语义不受影响），此处返回已完成的占位 disposable。
+        if (Schedulers.isInNonBlockingThread()) {
+            Mono.fromRunnable(() -> doScheduleRound(messages, sink, roundCounter, params, execCtx, query, retryAttempt))
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .subscribe(null, err -> {
+                        log.error("Round scheduling failed on boundedElastic: {}", err.getMessage(), err);
+                        execCtx.markTerminal("error");
+                        sessionPersister.persistOnTerminal(execCtx, messages, SignalType.ON_ERROR);
+                        sink.tryEmitNext(new AgentStreamEvent.Error(
+                                AgentErrorCode.LLM_CALL_FAILED, "Agent 执行轮调度失败", err.getMessage()));
+                        sink.tryEmitNext(new AgentStreamEvent.Complete());
+                        sink.tryEmitComplete();
+                    });
+            return Disposables.disposed();
+        }
+        return doScheduleRound(messages, sink, roundCounter, params, execCtx, query, retryAttempt);
+    }
+
+    private Disposable doScheduleRound(List<Message> messages, Sinks.Many<AgentStreamEvent> sink,
+                                       AtomicLong roundCounter, RunnableParams params,
+                                       AgentRuntimeContext execCtx, String query, int retryAttempt) {
         // LLM 流失败重试复用当前轮次号：重试不消耗新轮次，保证 trace 中 round 连续、maxRounds 语义正确
         long round = retryAttempt == 0 ? roundCounter.incrementAndGet() : roundCounter.get();
         // 同步运行时轮次计数，供终态调用汇总与 OTel span 标签消费
@@ -815,7 +854,12 @@ public class AgentLoopExecutor {
         }
 
         if (!hookManager.isEmpty()) {
-            hookManager.fireEvent(new BeforeReasoningEvent(execCtx, round));
+            try {
+                hookManager.fireEvent(new BeforeReasoningEvent(execCtx, round));
+            } catch (ContextOverflowException e) {
+                abortOnContextOverflow(execCtx, messages, sink, e);
+                return Disposables.disposed();
+            }
         }
 
         Disposable disposable = llmInvoker.buildRoundChatClient().prompt()
@@ -860,7 +904,17 @@ public class AgentLoopExecutor {
                                     log.debug("Task stopped, skip retry: conversationId={}", conversationId);
                                     return;
                                 }
-                                scheduleRound(messages, sink, roundCounter, params, execCtx, query, retryAttempt + 1);
+                                // 强制压缩内部会 block 调 LLM 摘要，IO 线程上会直接抛异常，
+                                // 压缩与重试必须一起搬到 boundedElastic 执行
+                                runOffNonBlocking(() -> {
+                                    try {
+                                        compactBeforeContextLengthRetry(err, messages, conversationId, execCtx);
+                                        scheduleRound(messages, sink, roundCounter, params, execCtx, query, retryAttempt + 1);
+                                    } catch (ContextOverflowException e) {
+                                        // 物理无解：重试必然复现超窗，直接终态
+                                        abortOnContextOverflow(execCtx, messages, sink, e);
+                                    }
+                                });
                             },
                             "LLM stream error",
                             () -> {
@@ -876,6 +930,59 @@ public class AgentLoopExecutor {
             taskManager.setDisposable(conversationId, disposable);
         }
         return disposable;
+    }
+
+    /**
+     * 非阻塞线程（reactor IO）上不能 block：切到 boundedElastic 执行；
+     * 已在阻塞线程则原地执行，避免无谓的线程切换。
+     */
+    private void runOffNonBlocking(Runnable action) {
+        if (!Schedulers.isInNonBlockingThread()) {
+            action.run();
+            return;
+        }
+        Mono.fromRunnable(action).subscribeOn(Schedulers.boundedElastic()).subscribe();
+    }
+
+    /**
+     * 上下文超限错误的重试前联动：LLM 返回 400 context-length 类错误说明当前上下文必然超窗，
+     * 盲目重试必然复现。重试前强制执行一次压缩链（绕过外层门禁），
+     * 把错误信号转化为强制压缩触发器（外层门禁阈值与模型窗口脱钩时的兜底）。
+     */
+    private void compactBeforeContextLengthRetry(Throwable err, List<Message> messages,
+                                                 String conversationId, AgentRuntimeContext execCtx) {
+        if (contextCompactor == null || !LlmInvoker.isContextLengthError(err)) {
+            return;
+        }
+        log.info("Context length error detected, forcing compaction before retry: conversationId={}", conversationId);
+        try {
+            contextCompactor.compactForced(
+                    messages, execCtx.getQuery(),
+                    conversationId, execCtx.getSessionId(), execCtx.getUserId(),
+                    execCtx.getTotalRounds(), execCtx.getTraceManager());
+        } catch (ContextOverflowException e) {
+            // 物理无解必须向上透出终止重试，不能当作普通压缩失败被吞掉
+            throw e;
+        } catch (Exception e) {
+            log.warn("Forced compaction before retry failed: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 物理无解终态：System 提示词或单条用户消息本身超过压缩预算，压缩链数学上不可能收敛，
+     * 直接终止本轮（不再重试——重试必然复现超窗），向下游发错误事件并正常收尾。
+     */
+    private void abortOnContextOverflow(AgentRuntimeContext execCtx, List<Message> messages,
+                                        Sinks.Many<AgentStreamEvent> sink, ContextOverflowException e) {
+        log.error("Context physically overflows compression budget, aborting without retry: {}", e.getMessage());
+        execCtx.markTerminal("error");
+        sessionPersister.persistOnTerminal(execCtx, messages, SignalType.ON_ERROR);
+        sink.tryEmitNext(new AgentStreamEvent.Error(
+                AgentErrorCode.CONTEXT_OVERFLOW,
+                "上下文物理超限：System 提示词或用户输入本身超过压缩预算，请精简提示词或更换更大窗口的模型",
+                e.getMessage()));
+        sink.tryEmitNext(new AgentStreamEvent.Complete());
+        sink.tryEmitComplete();
     }
 
     private void processChunk(ChatResponse chunk, Sinks.Many<AgentStreamEvent> sink,
@@ -932,6 +1039,12 @@ public class AgentLoopExecutor {
         int round = (int) roundCounter.get();
         String requestJson = state.advisorContext != null
                 ? (String) state.advisorContext.get(RequestLoggingAdvisor.LLM_REQUEST_JSON) : null;
+
+        // usage 校准：真实 prompt_tokens 回灌压缩门禁。必须在向 messages 追加本轮回复之前调用，
+        // 此时 messages 即本轮实际发送内容，校准出的偏差覆盖工具 schema 与 tokenizer 差异等全部系统性低估。
+        if (contextCompactor != null && state.promptTokens > 0) {
+            contextCompactor.calibrate(messages, (int) state.promptTokens);
+        }
 
         if (state.promptTokens >= 0 || state.finishReason != null) {
             log.debug("LLM response detail: conversationId={}, promptTokens={}, completionTokens={}, finishReason={}",
@@ -1128,6 +1241,10 @@ public class AgentLoopExecutor {
                 .doOnComplete(() -> {
                     String conversationId = params != null ? params.getConversationId() : null;
                     execCtx.accumulateTokens(finalUsage[0], finalUsage[1]);
+                    // usage 校准（同 finishRound）：追加最终回复前回灌本轮真实 prompt_tokens
+                    if (contextCompactor != null && finalUsage[0] > 0) {
+                        contextCompactor.calibrate(messages, (int) finalUsage[0]);
+                    }
                     // 将最终答案作为 AssistantMessage 追加到 messages，供终态落库捕获
                     if (!answerBuffer.isEmpty() || !reasoningBuffer.isEmpty()) {
                         Map<String, Object> props = Map.of("reasoningContent", reasoningBuffer.toString());

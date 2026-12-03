@@ -39,7 +39,7 @@ public final class HeadingSplitter extends TextSplitter {
 
     /**
      * 父块默认最大 code point 数。父块会被拼成工具结果返回给 Agent，默认取 ReactAgent
-     * 工具结果源头卸载阈值（toolResultEvictionChars，默认 20000 字符）的一个安全比例，
+     * 工具结果源头卸载阈值（toolResultEvictionTokens，默认 20000 token）的一个安全比例，
      * 避免单段图片/表格描述堆叠的父块撑爆 Agent 上下文。可通过 {@link Builder#maxParentSize(int)} 覆盖，
      * 传 0 恢复为不限制。
      */
@@ -391,7 +391,7 @@ public final class HeadingSplitter extends TextSplitter {
         /**
          * 父块最大 code point 数，超过则拆成多个子父块；0 表示不限制。
          * 默认 {@link #DEFAULT_MAX_PARENT_SIZE}。父块会作为检索结果返回给 Agent，
-         * 建议保持不超过 Agent 工具结果的卸载阈值（ReactAgent toolResultEvictionChars）。
+         * 建议保持不超过 Agent 工具结果的卸载阈值（ReactAgent toolResultEvictionTokens）。
          */
         public Builder maxParentSize(int maxParentSize) {
             this.maxParentSize = maxParentSize;

@@ -16,17 +16,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 6 层上下文压缩策略触发测试（流式）。
+ * 5 层上下文压缩策略触发测试（流式）。
  * <p>
  * 修改 testNumber 切换测试场景，直接运行 main 方法即可：
  * <pre>
  * 1: L1 HistoricalToolList — 历史 ≥4 连续工具消息被字符串模板替换
  * 2: L2 LargeMsgOffloadWithKeep — 历史区域单条大消息 offload（保护 lastKeep）
- * 3: L3 LargeMsgOffloadNoKeep — 大消息 offload（仅保护最新 Assistant）
- * 4: L4 HistoricalRoundSummary — 历史轮次 LLM 摘要
- * 5: L5 CurrentRoundLargeMsg — 当前轮单条大消息 LLM 摘要
- * 6: L6 CurrentRoundOverall — 当前轮整体 LLM 压缩
- * 7: 综合 — 连续多轮，观察各层在真实对话中的触发
+ * 3: L3 LargeMsgOffloadNoKeep — 大消息 offload（完整历史区，不受 lastKeep 保护）
+ * 4: L4 CurrentRoundLargeMsg — 当前轮单条大消息 offload（预览 + 回捞引用）
+ * 5: L5 GlobalFallbackSummary — 全局兜底压缩（前缀 offload + LLM 摘要，tail 逐字保留）
+ * 6: 综合 — 连续多轮，观察各层在真实对话中的触发
  * </pre>
  * <p>
  * 每个场景运行后查 agentx_session 表的 working_messages / offload_context 验证。
@@ -48,8 +47,7 @@ public class CompressionLayerTest {
             case 3 -> testL3(chatModel, dataSource);
             case 4 -> testL4(chatModel, dataSource);
             case 5 -> testL5(chatModel, dataSource);
-            case 6 -> testL6(chatModel, dataSource);
-            case 7 -> testAll(chatModel, dataSource);
+            case 6 -> testAll(chatModel, dataSource);
             default -> System.out.println("Unknown test number: " + testNumber);
         }
     }
@@ -59,17 +57,17 @@ public class CompressionLayerTest {
     /**
      * 用单轮连续工具链稳定触发 L1。
      * 第一轮先累计完整工具链，第二轮进入前再用 msgThreshold 打开总闸门，
-     * 避免首轮执行过程中被 L6 抢先压当前区。
+     * 避免首轮执行过程中被 L5 抢先压当前区。
      */
     static void testL1(ChatModel chatModel, DataSource dataSource) {
+        // 1M 窗口模拟：token 门禁永不触发，仅靠 msgThreshold 打开总闸门
         ContextPolicy policy = ContextPolicy.builder()
                 .lastKeep(2)
                 .msgThreshold(8)
-                .tokenThreshold(99999)
+                .contextWindowTokens(1_000_000)
                 .minConsecutiveToolMessages(4)
                 .minCompressionTokens(20)
                 .largePayloadTokens(99999)
-                .currentRoundRatio(0.9)
                 .build();
         ReactAgent agent = buildAgent(chatModel, dataSource, policy);
         RunnableParams params = RunnableParams.builder()
@@ -98,7 +96,7 @@ public class CompressionLayerTest {
         ContextPolicy policy = ContextPolicy.builder()
                 .lastKeep(4)
                 .msgThreshold(15)
-                .tokenThreshold(99999)
+                .contextWindowTokens(1_000_000)
                 .minConsecutiveToolMessages(99)
                 .minCompressionTokens(99999)
                 .largePayloadTokens(300)
@@ -125,7 +123,7 @@ public class CompressionLayerTest {
         ContextPolicy policy = ContextPolicy.builder()
                 .lastKeep(8)
                 .msgThreshold(15)
-                .tokenThreshold(99999)
+                .contextWindowTokens(1_000_000)
                 .minConsecutiveToolMessages(99)
                 .minCompressionTokens(99999)
                 .largePayloadTokens(300)
@@ -142,43 +140,18 @@ public class CompressionLayerTest {
         verifyState(dataSource, params.getConversationId(), "L3");
     }
 
-    // ==================== L4: HistoricalRoundSummary ====================
-
-    /**
-     * 用 msgThreshold 把首次压缩检查放到第 3 轮开始前，确保前两轮完整落入历史区。
-     * lastKeep 设为 1，让两轮 user→assistant 都能进入 L4 扫描范围。
-     */
-    static void testL4(ChatModel chatModel, DataSource dataSource) {
-        ContextPolicy policy = ContextPolicy.builder()
-                .lastKeep(1)
-                .msgThreshold(9)
-                .tokenThreshold(99999)
-                .minConsecutiveToolMessages(99)
-                .minCompressionTokens(100)
-                .largePayloadTokens(99999)
-                .maxLlmCompressionCount(2)
-                .build();
-        ReactAgent agent = buildAgent(chatModel, dataSource, policy);
-        RunnableParams params = newParams();
-
-        streamOnce(agent, "请调用 getCityDetail 介绍北京的景点、美食和文化，并用两三句话总结。", params);
-        streamOnce(agent, "请调用 getCityDetail 介绍上海的景点、美食和文化，并用两三句话总结。", params);
-        streamOnce(agent, "总结前两轮城市介绍的共同点和差异", params);
-
-        verifyState(dataSource, params.getConversationId(), "L4");
-    }
-
-    // ==================== L5: CurrentRoundLargeMsg ====================
+    // ==================== L4: CurrentRoundLargeMsg ====================
 
     /**
      * 单轮内先返回一条超大工具结果，再在同轮继续生成最终答案。
-     * 压缩点发生在“工具返回后、最终回答前”的下一次 LLM 调用前，稳定命中 L5。
+     * 压缩点发生在“工具返回后、最终回答前”的下一次 LLM 调用前，稳定命中 L4。
      */
-    static void testL5(ChatModel chatModel, DataSource dataSource) {
+    static void testL4(ChatModel chatModel, DataSource dataSource) {
+        // 700 窗口模拟：token 门禁 ≈ 490，工具大结果返回即触发
         ContextPolicy policy = ContextPolicy.builder()
                 .lastKeep(99)
                 .msgThreshold(99999)
-                .tokenThreshold(500)
+                .contextWindowTokens(700)
                 .minConsecutiveToolMessages(99)
                 .minCompressionTokens(99999)
                 .largePayloadTokens(300)
@@ -191,24 +164,25 @@ public class CompressionLayerTest {
                         + "读取完成后，只基于文档内容提炼 3 条核心要点。",
                 params);
 
-        verifyState(dataSource, params.getConversationId(), "L5");
+        verifyState(dataSource, params.getConversationId(), "L4");
     }
 
-    // ==================== L6: CurrentRoundOverall ====================
+    // ==================== L5: GlobalFallbackSummary ====================
 
     /**
-     * 用消息数总闸门稳定打开策略链，再让当前轮整体压缩落到 L6。
-     * 单条消息都不大，且 lastKeep 极大、L1-L5 都不会先吃掉当前轮内容。
+     * 用消息数总闸门稳定打开策略链，再让全局兜底压缩落到 L5：
+     * L1-L4 全部不命中后，前缀整体 offload + LLM 交接摘要，tail 逐字保留。
+     * 单条消息都不大，且 lastKeep 极大、L1-L4 都不会先吃掉会话内容。
      */
-    static void testL6(ChatModel chatModel, DataSource dataSource) {
+    static void testL5(ChatModel chatModel, DataSource dataSource) {
+        // 4K 窗口模拟：token 门禁 ≈ 2800，tail 保留预算 ≈ 600，稳定落到 L5
         ContextPolicy policy = ContextPolicy.builder()
                 .lastKeep(99)
                 .msgThreshold(12)
-                .tokenThreshold(99999)
+                .contextWindowTokens(4_000)
                 .minConsecutiveToolMessages(99)
                 .minCompressionTokens(150)
                 .largePayloadTokens(99999)
-                .currentRoundRatio(0.3)
                 .build();
         ReactAgent agent = buildAgent(chatModel, dataSource, policy);
         RunnableParams params = newParams();
@@ -222,7 +196,7 @@ public class CompressionLayerTest {
                         + "所有工具结果都拿到后，再给我一段详细对比分析。",
                 params);
 
-        verifyState(dataSource, params.getConversationId(), "L6");
+        verifyState(dataSource, params.getConversationId(), "L5");
     }
 
     // ==================== 综合：连续多轮观察各层 ====================
@@ -231,14 +205,14 @@ public class CompressionLayerTest {
      * 用一套相对中庸的配置，跑多轮真实对话，观察日志里哪层触发。
      */
     static void testAll(ChatModel chatModel, DataSource dataSource) {
+        // 1.2K 窗口模拟：token 门禁 ≈ 840，tail 保留预算 ≈ 180
         ContextPolicy policy = ContextPolicy.builder()
                 .lastKeep(8)
                 .msgThreshold(99999)
-                .tokenThreshold(800)
+                .contextWindowTokens(1_200)
                 .minConsecutiveToolMessages(4)
                 .minCompressionTokens(200)
                 .largePayloadTokens(500)
-                .currentRoundRatio(0.3)
                 .build();
         ReactAgent agent = buildAgent(chatModel, dataSource, policy);
         RunnableParams params = newParams();
@@ -300,7 +274,7 @@ public class CompressionLayerTest {
                         + "ORDER BY item_index LIMIT 5",
                 convId);
         if (offloadRows.isEmpty()) {
-            System.out.println("[offload_context] 无（未触发 L2/L3/L5，或未启用 session）");
+            System.out.println("[offload_context] 无（未触发 L2/L3/L4，或未启用 session）");
         } else {
             System.out.println("[offload_context] 共 " + offloadRows.size() + "+ 条原文（前 5 条预览）：");
             offloadRows.forEach(row -> System.out.println("  idx=" + row.get("item_index")

@@ -19,6 +19,11 @@ public enum AgentErrorCode {
     LLM_EMPTY_RESPONSE("E1002"),
 
     /**
+     * 上下文物理超限（System 提示词或单条用户消息本身超过压缩预算，压缩链无法收敛）
+     */
+    CONTEXT_OVERFLOW("E1003"),
+
+    /**
      * 同一会话存在并发执行
      */
     CONCURRENT_EXECUTION("E2001"),

@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 
@@ -15,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 大消息 offload 策略基类（L2/L3 共享逻辑）。
+ * 大消息 offload 策略基类（L2/L3/L4 共享逻辑）。
  * 子类只需实现 {@link #scanEnd(CompressionContext)} 决定扫描上界。
  *
  * @author bigchui
@@ -25,10 +26,16 @@ public abstract class AbstractLargeMsgOffloadStrategy implements CompressionStra
     private static final Logger log = LoggerFactory.getLogger(AbstractLargeMsgOffloadStrategy.class);
 
     /**
-     * 历史轮次扫描下界（inclusive），子类可覆盖。
+     * 扫描下界（inclusive），子类可覆盖。
+     * 默认跳过头部 System 段——System 是 agent 定义，永不参与压缩（预览化会破坏 agent 身份）。
      */
     protected int scanStart(CompressionContext ctx) {
-        return 0;
+        List<Message> messages = ctx.messages();
+        int i = 0;
+        while (i < messages.size() && messages.get(i) instanceof SystemMessage) {
+            i++;
+        }
+        return i;
     }
 
     /**
@@ -77,12 +84,13 @@ public abstract class AbstractLargeMsgOffloadStrategy implements CompressionStra
     }
 
     /**
-     * 用预览 + offload 引用替换原消息，保留原消息的 role 与结构。
+     * 用预览 + offload 引用替换原消息，保留原消息的 role 与结构（协议安全）。
      * - ToolResponseMessage：保留 id/name，重建 ToolResponseMessage（仅替换 responseData）
      * - AssistantMessage 纯文本：重建 AssistantMessage
      * - UserMessage：重建 UserMessage
+     * <p>公共工具方法，L5 收尾的 tail 预览化同样复用。
      */
-    private Message replaceWithPreview(Message original, String uuid, ContextPolicy policy) {
+    public static Message replaceWithPreview(Message original, String uuid, ContextPolicy policy) {
         String fullText = extractText(original);
         int keep = policy.offloadPreviewChars();
         String preview;
@@ -109,7 +117,7 @@ public abstract class AbstractLargeMsgOffloadStrategy implements CompressionStra
         return new UserMessage(preview);
     }
 
-    private String extractText(Message msg) {
+    private static String extractText(Message msg) {
         if (msg instanceof AssistantMessage am) {
             return am.getText() != null ? am.getText() : "";
         }

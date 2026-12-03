@@ -7,7 +7,7 @@
     <parent>
         <groupId>com.agentx.ai</groupId>
         <artifactId>spring-ai-agentx</artifactId>
-        <version>1.0.2</version>
+        <version>1.0.2-M1</version>
     </parent>
 
     <artifactId>spring-ai-agentx-samples</artifactId>
@@ -24,6 +24,11 @@
             <groupId>com.agentx.ai</groupId>
             <artifactId>spring-ai-agentx-core</artifactId>
             <version>${project.version}</version>
+        </dependency>
+        <!-- micrometer-tracing：core 中为 optional，samples 直连 ContextCompactor 构造需显式引入 -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing</artifactId>
         </dependency>
 
         <dependency>

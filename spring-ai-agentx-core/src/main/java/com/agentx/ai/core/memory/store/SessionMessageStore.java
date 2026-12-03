@@ -226,8 +226,13 @@ public class SessionMessageStore {
     }
 
     /**
-     * 覆盖写：先删除指定 conversationId+stateKey 的全部行，再批量插入。
-     * 用于 working_messages 等需要随压缩演进的视图状态。
+     * 覆盖写（会话级滚动视图）：先删除 conversationId+agentKey+stateKey 下【全部】行（不区分 session_id），
+     * 再以写入时的 sessionId 批量插入。用于 working_messages 等只关心"会话当前形态"的状态。
+     *
+     * <p>语义注意：state 行上的 session_id 表示"最后写入者"而非归属关系——同一会话下
+     * 只有最后一次写入的 session 持有该状态，此前 session 的行已被清除。
+     * 读取方（如 LoopMessageBuilder）必须按 conversationId 读取，不得按 session_id 过滤；
+     * 需要逐 session 的原始历史请用 {@code original_messages}（append-only，逐 session 独立）。
      */
     public void replaceMessages(String conversationId, long sessionId, String userId,
                                 String stateKey, List<Message> messages) {

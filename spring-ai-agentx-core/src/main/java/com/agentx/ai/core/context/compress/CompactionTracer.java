@@ -29,7 +29,7 @@ public class CompactionTracer {
     }
 
     /**
-     * 记录一次压缩：先落 COMPACT span，若有摘要 LLM 调用（L4/L5/L6）再落一条 LLM 子 span。
+     * 记录一次压缩：先落 COMPACT span，若有摘要 LLM 调用（L5）再落一条 LLM 子 span。
      *
      * @param summaryPromptTokens     摘要调用的累计输入 token（>0 表示发生过摘要调用）
      * @param summaryCompletionTokens 摘要调用的累计输出 token

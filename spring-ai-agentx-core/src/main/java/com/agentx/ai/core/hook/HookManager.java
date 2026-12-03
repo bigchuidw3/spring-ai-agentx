@@ -1,5 +1,6 @@
 package com.agentx.ai.core.hook;
 
+import com.agentx.ai.core.context.ContextOverflowException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -11,7 +12,8 @@ import java.util.List;
  * Hook 注册表与触发器。
  *
  * <p>按 priority 降序排列 Hook，依次调用 onEvent。单个 Hook 抛异常只记录日志，
- * 不影响主流程和其他 Hook。无 Hook 时所有调用零开销短路。
+ * 不影响主流程和其他 Hook（例外：{@link ContextOverflowException} 向上透传，终止本轮）。
+ * 无 Hook 时所有调用零开销短路。
  *
  * @author bigchui
  */
@@ -58,6 +60,10 @@ public class HookManager {
                 if (result != null) {
                     current = result;
                 }
+            } catch (ContextOverflowException e) {
+                // 压缩守卫的物理无解信号必须终止本轮（重试必然复现超窗），
+                // 不属于 hook 自身失败，不参与 hook 容错
+                throw e;
             } catch (Exception e) {
                 log.error("Hook [{}] 执行失败: {}", hook.getClass().getSimpleName(), e.getMessage(), e);
             }
