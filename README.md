@@ -23,17 +23,19 @@ Spring AI AgentX 是一款面向 Java 开发者的 AI Agent 开发框架。框�
 | 能力 | 说明 |
 |------|------|
 | ReAct Agent 引擎 | 基于 Reasoning + Acting 驱动多轮执行闭环，统一处理 LLM 调用、工具调用与终态收敛 |
-| 同步与流式输出 | `call` / `stream` 双模式，流式基于 Reactor Flux，支持流式中途停止 |
+| 同步与流式输出 | `call` / `stream` 双模式，流式基于 Reactor Flux，支持流式中途停止；事件分 Thinking / Text / ToolStart / ToolEnd / Paused / Error / Complete 七类，均带 `SubAgentSource`，子 Agent 的流式输出能与父级区分开 |
 | 当前会话记忆 | `agentx_conversation` 记录每次调用边界；`agentx_session` 按 `original_messages`、`working_messages`、`offload_context` 三种状态键维护会话状态 |
 | 长期记忆 | 从 `original_messages` 异步抽取跨会话知识，写入外部 VectorStore；每次调用前按 `userId` 语义检索注入 system prompt |
-| 上下文压缩 | 5 层渐进式压缩策略链：L1-L4 规则替换/offload（不调 LLM，原文可回捞）、L5 全局摘要兜底（唯一 LLM 出口）；比例制预算锚定模型窗口，收敛性保证"门禁通过 → 输出必然达标"；System/用户消息物理超限直接报错（详见 [04-上下文压缩机制](docs/core/v1_2/04-上下文压缩机制.md)） |
-| 结构化输出 | `RunnableParams.outputType(...)` 按单次调用启用 JSON 输出，不影响同一会话中的普通对话 |
+| 上下文压缩 | 5 层渐进式压缩策略链：L1-L4 规则替换/offload（不调 LLM，原文用 `context_reload` 工具回捞）、L5 全局摘要兜底（唯一 LLM 出口）；比例制预算锚定模型窗口，收敛性保证"门禁通过 → 输出必然达标"；System/用户消息物理超限直接报错（详见 [04-上下文压缩机制](docs/core/v1_2/04-上下文压缩机制.md)） |
+| 结构化输出 | `RunnableParams.outputType(...)` 按单次调用启用 JSON 输出并反序列化为目标类型，不影响同一会话中的普通对话；模型返回非法 JSON 时按修复规则还原后再解析 |
 | 工具调度与 MCP | 原生 Function Calling + MCP 协议，工具执行由框架统一接管；支持 ToolSearch 按需发现 |
 | 运行时参数注入 | `RunnableParams` 动态覆盖工具参数，精准控制工具行为 |
+| 系统提示词拼装 | system prompt 由 `instructions` 基础段、长期记忆检索段、`RunnableParams` 自定义参数段依次拼接；注册 ToolSearch / TodoWrite 后自动追加对应使用引导，这段提示词调用方不用手写 |
 | 任务管理与并发控制 | 会话级并发控制与中断机制，保障同一会话执行的有序性与可控性 |
 | Human-in-the-Loop | `askUser(true)` 默认注册内置 `ask_user` 工具与对应暂停拦截；支持审批类工具与输入类工具两种语义 |
 | 中断与恢复 | `agentx_pause_state` 持久化暂停快照，统一支持 `HITL_TOOL_REQUEST` 与 `USER_INTERRUPT` 两种暂停原因 |
 | 多智能体 | 子 Agent 以 `call_{name}`（预定义）或 `spawn_subagent`（运行时派生）工具委派；子 Agent 按 `agent_key` 独立分区，具备跨调用多轮记忆、独立可观测性与广播中断/流式续跑 |
+| 任务黑板 | `agentx_task_board` 存会话级委派执行记录（append-only）：查询工具 `list_tasks` / `get_task` 由调用方注册即开启，开启后框架自动落行（`content` = 任务原文、`result` = 结果原文）；`list_tasks` 返回带完成时间的 JSON 概要，`get_task` 按窗口续读长结果（详见 [05-任务黑板](docs/core/v1_2/05-任务黑板.md)） |
 | TraceAudit 追踪审计 | `agentx_trace` 统一 Span 模型（LLM / TOOL / COMPACT 一张表），记录每轮请求响应原文、工具入参出参、token 与耗时，全链路带 `user_id` |
 | TodoWrite 任务追踪 | 结构化任务列表工具，支持流式 TodoProgress 事件 |
 | Skills 技能体系 | 按需加载技能内容，减少大段提示词常驻上下文 |
@@ -41,6 +43,7 @@ Spring AI AgentX 是一款面向 Java 开发者的 AI Agent 开发框架。框�
 | 异常处理与重试 | 内置透明重试机制，统一异常处理（AgentException + AgentErrorCode） |
 | Hook 生命周期机制 | 7 个 Hook 事件覆盖 Agent 全生命周期，支持 Before* 干预输入和 After* 观测结果，通过 AgentRuntimeContext 操控共享状态 |
 | 可观测性 | 基于 OpenTelemetry 标准将 Agent 调用链路输出为 trace 树；`TracingHook` 产出 `agentx` 根/工具 span，`ChatContentObservationHandler` 补齐 LLM span 的 prompt/completion，可对接 Opik / Langfuse / Jaeger 等任意 OTLP 平台；自建审计三表全链路 `user_id` 数据隔离 |
+| 请求日志 | `requestLogging(true)` 自动注册 `RequestLoggingAdvisor`，每次 LLM 调用前打印近似入参 JSON，用于本地调试；与 TraceAudit 落库互补，不互相替代 |
 | 沙箱隔离执行 | BashTool / FileSystemTools / GrepTool 在 Docker 容器或本地受限目录中执行；支持快照持久化自动恢复、常驻模式（`autoRelease`）、宿主机目录挂载（`mount`）、按容器名手动销毁（`destroyByName`）；CONVERSATION / USER 隔离级别与严格模式 fail-closed |
 
 ## RAG 模块
