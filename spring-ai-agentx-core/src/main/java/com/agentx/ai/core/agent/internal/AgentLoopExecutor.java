@@ -27,6 +27,7 @@ import com.agentx.ai.core.hook.BeforeReasoningEvent;
 import com.agentx.ai.core.hook.ErrorEvent;
 import com.agentx.ai.core.stage.AgentRuntimeContext;
 import com.agentx.ai.core.stage.ThinkTagParser;
+import com.agentx.ai.core.task.TaskBoardStore;
 import com.agentx.ai.core.utils.JsonRepairUtil;
 
 import com.agentx.ai.core.memory.LongTermMemoryManager;
@@ -176,7 +177,8 @@ public class AgentLoopExecutor {
 
         // 工具调用执行器
         this.toolCallExecutor = new ToolCallExecutor(toolMap, new ObjectMapper(),
-                builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionTokens);
+                builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionTokens,
+                builder.taskBoardStore);
     }
 
     public static Builder builder() {
@@ -210,6 +212,7 @@ public class AgentLoopExecutor {
         private ObservationRegistry observationRegistry;
         private OffloadStore offloadStore;
         private int toolResultEvictionTokens;
+        private TaskBoardStore taskBoardStore;
 
         public Builder chatClient(ChatClient v) {
             this.chatClient = v;
@@ -268,6 +271,11 @@ public class AgentLoopExecutor {
 
         public Builder toolResultEvictionTokens(int v) {
             this.toolResultEvictionTokens = v;
+            return this;
+        }
+
+        public Builder taskBoardStore(TaskBoardStore v) {
+            this.taskBoardStore = v;
             return this;
         }
 

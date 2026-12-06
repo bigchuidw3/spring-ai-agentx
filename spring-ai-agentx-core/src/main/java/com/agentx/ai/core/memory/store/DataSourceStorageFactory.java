@@ -2,6 +2,8 @@ package com.agentx.ai.core.memory.store;
 
 import com.agentx.ai.core.interrupt.JdbcPauseStateStore;
 import com.agentx.ai.core.interrupt.PauseStateStore;
+import com.agentx.ai.core.task.JdbcTaskBoardStore;
+import com.agentx.ai.core.task.TaskBoardStore;
 import com.agentx.ai.core.trace.TraceStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,6 +85,21 @@ public class DataSourceStorageFactory {
         JdbcPauseStateStore store = new JdbcPauseStateStore(dataSource);
         store.initialize();
         log.info("Created and initialized PauseStateStore (agentx_pause_state table)");
+        return store;
+    }
+
+    /**
+     * 基于 DataSource 创建 TaskBoardStore。
+     *
+     * 自动创建 {@code agentx_task_board} 表（会话级共享任务黑板）。
+     *
+     * @param dataSource 数据源
+     * @return TaskBoardStore 实例
+     */
+    public static TaskBoardStore createTaskBoardStore(DataSource dataSource) {
+        JdbcTaskBoardStore store = new JdbcTaskBoardStore(dataSource);
+        store.initialize();
+        log.info("Created and initialized TaskBoardStore (agentx_task_board table)");
         return store;
     }
 }

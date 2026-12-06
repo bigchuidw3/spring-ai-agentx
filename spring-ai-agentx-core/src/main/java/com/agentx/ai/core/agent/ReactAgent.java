@@ -23,6 +23,9 @@ import com.agentx.ai.core.agent.internal.SubAgentInterruptRegistry;
 import com.agentx.ai.core.interrupt.PauseStateStore;
 import com.agentx.ai.core.interrupt.InMemoryPauseStateStore;
 import com.agentx.ai.core.interrupt.PauseReason;
+import com.agentx.ai.core.task.InMemoryTaskBoardStore;
+import com.agentx.ai.core.task.TaskBoardStore;
+import com.agentx.ai.core.task.TaskBoardTools;
 import com.agentx.ai.core.model.AgentResult;
 import com.agentx.ai.core.model.AgentStreamEvent;
 import com.agentx.ai.core.model.PauseState;
@@ -116,6 +119,8 @@ public class ReactAgent {
     private final ObservationRegistry observationRegistry;
     /** 父 Agent 透传的 Tracer：子 Agent 未显式配置 TracingHook 时，自动产出可观测性 span。 */
     private Tracer tracer;
+    /** 会话级任务黑板（可选）：启用后委派结果自动落行；只读查询工具由调用方注册（子 Agent 执行结果共享区）。 */
+    private TaskBoardStore taskBoardStore;
 
     /**
      * Agent 暂停状态存储。默认内存实现，可通过 {@link Builder#stateStore(PauseStateStore)} 自定义。
@@ -185,6 +190,7 @@ public class ReactAgent {
         this.stateStore = stateStore;
         this.observationRegistry = builder.observationRegistry;
         this.tracer = builder.tracer;
+        this.taskBoardStore = builder.taskBoardStore;
     }
 
     private static SandboxManager buildSandboxManager(Builder builder) {
@@ -270,7 +276,8 @@ public class ReactAgent {
                 .observationRegistry(observationRegistry)
                 .offloadStore(offloadStore)
                 .toolResultEvictionTokens(this.contextPolicy != null
-                        ? this.contextPolicy.toolResultEvictionTokens() : 0);
+                        ? this.contextPolicy.toolResultEvictionTokens() : 0)
+                .taskBoardStore(taskBoardStore);
 
         // 上下文压缩（可选，按需引入 ContextCompactionHook）
         if (this.contextPolicy != null) {
@@ -607,10 +614,20 @@ public class ReactAgent {
     }
 
     /**
-     * 配置为子 Agent：parent store 非 null 时复用，agentKey 默认取 name（调用方已显式指定则保留）。
+     * 配置为子 Agent（不继承任务黑板）：agentKey 默认取 name（调用方已显式指定则保留）。
+     * 黑板存储归 master 所有，本重载会把子 Agent 的 store 置空——需要共享黑板时用四参重载。
      */
     public void configureAsSubAgent(TraceStore parentTraceStore, SessionMessageStore parentSessionMessageStore,
                                     Tracer parentTracer) {
+        configureAsSubAgent(parentTraceStore, parentSessionMessageStore, parentTracer, null);
+    }
+
+    /**
+     * 配置为子 Agent（完整重载）：额外继承父的任务黑板（运行时经 ToolContext 供查询工具使用）。
+     * 黑板查询工具不在此自动挂载，由调用方按需注册。
+     */
+    public void configureAsSubAgent(TraceStore parentTraceStore, SessionMessageStore parentSessionMessageStore,
+                                    Tracer parentTracer, TaskBoardStore parentTaskBoardStore) {
         if (parentTraceStore != null) {
             this.traceStore = parentTraceStore;
         }
@@ -620,6 +637,9 @@ public class ReactAgent {
         if (parentTracer != null) {
             this.tracer = parentTracer;
         }
+        // 黑板存储归 master 所有（会话级）：父级未启用（null）时一并覆盖，
+        // 子 Agent 不保留构建期自建的 store，查询工具会明确返回「黑板不可用」，避免静默查空
+        this.taskBoardStore = parentTaskBoardStore;
         if (this.agentKey == null || "master".equals(this.agentKey)) {
             this.agentKey = this.name;
         }
@@ -699,6 +719,7 @@ public class ReactAgent {
         private boolean enableTrace = true;
         private ObservationRegistry observationRegistry;
         private Tracer tracer;
+        private TaskBoardStore taskBoardStore;
         private PauseStateStore stateStore;
         private final List<Supplier<ReactAgent>> subAgentProviders = new ArrayList<>();
 
@@ -742,6 +763,15 @@ public class ReactAgent {
 
         public Builder tracer(Tracer tracer) {
             this.tracer = tracer;
+            return this;
+        }
+
+        /**
+         * 启用会话级任务黑板：委派结果自动落行（查询工具由调用方注册，见 {@code TaskBoardTools.create()}）。
+         * 传 null（默认）则完全不启用，零配置零侵入。
+         */
+        public Builder taskBoardStore(TaskBoardStore taskBoardStore) {
+            this.taskBoardStore = taskBoardStore;
             return this;
         }
 
@@ -1115,13 +1145,27 @@ public class ReactAgent {
             SessionMessageStore sessionMessageStore = null;
             ConversationStore conversationStore = null;
 
-            // 传入 DataSource 时，框架创建会话/调用边界/追踪存储
-            // 是否实际写入由各 enableXXX 在运行时控制
+            // 任务黑板启用判定：显式传入 store，或调用方注册了黑板查询工具（TaskBoardTools.create() 的实例）。
+            // 按实例身份判定，调用方自定义的同名工具不会误开黑板。
+            // 未启用时不创建任何存储、委派结果也不落行——不配置就不启用。
+            boolean taskBoardEnabled = taskBoardStore != null
+                    || tools.stream().anyMatch(TaskBoardTools::isTaskBoardTool);
+
+            // 传入 DataSource 时，框架创建会话/调用边界/追踪存储；任务黑板仅在启用时建表
             TraceStore traceStore = null;
             if (dataSource != null) {
                 sessionMessageStore = DataSourceStorageFactory.createSessionMessageStore(dataSource);
                 conversationStore = DataSourceStorageFactory.createConversationStore(dataSource);
                 traceStore = DataSourceStorageFactory.createTraceStore(dataSource);
+                if (taskBoardStore == null && taskBoardEnabled) {
+                    taskBoardStore = DataSourceStorageFactory.createTaskBoardStore(dataSource);
+                }
+            }
+
+            // 未配 DataSource 时启用黑板走内存实现（测试与本地开发验证用，重启不保留）
+            if (taskBoardStore == null && taskBoardEnabled) {
+                taskBoardStore = new InMemoryTaskBoardStore();
+                log.info("[TaskBoard] 未配置 DataSource，任务黑板使用内存实现（会话级共享，重启不保留）");
             }
 
             // 传入 LongTermMemoryConfig 时，启用长期记忆
@@ -1162,6 +1206,12 @@ public class ReactAgent {
             // - 注入父 TraceStore（受父 enableTrace 控制，要开一起开）
             final TraceStore subAgentTraceStore = this.enableTrace ? traceStore : null;
             final SessionMessageStore parentSessionMessageStore = sessionMessageStore;
+            final TaskBoardStore parentTaskBoardStore = this.taskBoardStore;
+
+            // 任务黑板查询工具（list_tasks/get_task）不自动挂载：作为补充工具由调用方按需
+            // 注册（TaskBoardTools.create()），注册即启用黑板（上方据此创建存储并落行）。
+            // 未注册且未显式传入 store 时，黑板存储为 null，委派结果不落行。
+
             Set<String> seenSubAgentNames = new HashSet<>();
             for (Supplier<ReactAgent> provider : subAgentProviders) {
                 ReactAgent prototype = provider.get();
@@ -1175,10 +1225,12 @@ public class ReactAgent {
                 }
                 Supplier<ReactAgent> wrappedProvider = () -> {
                     ReactAgent agent = provider.get();
-                    agent.configureAsSubAgent(subAgentTraceStore, parentSessionMessageStore, this.tracer);
+                    agent.configureAsSubAgent(subAgentTraceStore, parentSessionMessageStore,
+                            this.tracer, parentTaskBoardStore);
                     return agent;
                 };
-                tools.add(SubAgentTool.create(agentName, agentDesc, wrappedProvider));
+                tools.add(SubAgentTool.create(agentName, agentDesc, wrappedProvider,
+                        parentTaskBoardStore != null));
             }
 
             // 动态派生的子 Agent 工具（spawn_subagent）注入父 Tracer，复用产出可观测性

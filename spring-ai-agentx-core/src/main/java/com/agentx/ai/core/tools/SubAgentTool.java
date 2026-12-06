@@ -8,13 +8,19 @@ import com.agentx.ai.core.model.PauseState;
 import com.agentx.ai.core.model.RunnableParams;
 import com.agentx.ai.core.model.SubAgentSource;
 import com.agentx.ai.core.advisors.PauseAdvisor;
+import com.agentx.ai.core.task.TaskBoardRecord;
+import com.agentx.ai.core.task.TaskBoardStore;
+import com.agentx.ai.core.task.TaskBoardTools;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import io.micrometer.tracing.Tracer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.ai.tool.function.FunctionToolCallback;
+import org.springframework.ai.tool.metadata.ToolMetadata;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 
@@ -50,8 +56,15 @@ public class SubAgentTool {
     /** 动态派生（spawn_subagent）的默认工具描述，调用方未显式传入时使用。 */
     private static final String DEFAULT_DYNAMIC_DESCRIPTION = "派生一个临时子 Agent 独立/并行处理子任务";
 
+    /** 黑板承诺句：按黑板启用状态拼接进工具描述，未启用时不承诺，避免误导 LLM。 */
+    private static String blackboardPromise(boolean enabled) {
+        return enabled
+                ? "执行结束后框架自动把结果记录到会话任务黑板，供其他子Agent查询。"
+                : "";
+    }
+
     /**
-     * 创建 SubAgentTool 的 ToolCallback。
+     * 创建 SubAgentTool 的 ToolCallback（不承诺黑板落行）。
      *
      * @param agentName     子 Agent 名称（工具名称自动生成为 call_{name}）
      * @param description   工具描述（LLM 根据此描述决定是否委派）
@@ -60,10 +73,29 @@ public class SubAgentTool {
      */
     public static ToolCallback create(String agentName, String description,
                                       Supplier<ReactAgent> agentProvider) {
+        return create(agentName, description, agentProvider, false);
+    }
+
+    /**
+     * 创建 SubAgentTool 的 ToolCallback（可指定黑板状态）。
+     *
+     * <p>blackboardEnabled=false（父 Agent 未启用任务黑板，无可用 store）时，
+     * 工具描述不再宣称结果会落黑板，避免误导 LLM。通过 {@code .subAgent(...)} 注册时
+     * 由 {@code ReactAgent.build()} 按父级实际状态传入；直接调用本方法时由调用方决定。
+     *
+     * @param agentName         子 Agent 名称（工具名称自动生成为 call_{name}）
+     * @param description       工具描述（LLM 根据此描述决定是否委派）
+     * @param agentProvider     子 Agent 工厂（每次调用创建新实例）
+     * @param blackboardEnabled 父 Agent 是否启用任务黑板
+     * @return ToolCallback
+     */
+    public static ToolCallback create(String agentName, String description,
+                                      Supplier<ReactAgent> agentProvider, boolean blackboardEnabled) {
         String toolName = "call_" + agentName;
         String toolDescription = description
                 + "。将任务委派给此子Agent处理。message 为任务描述；"
-                + "该子Agent按名称保留会话记忆，同名调用自动续接之前的会话。";
+                + "该子Agent按名称保留会话记忆，同名调用自动续接之前的会话；"
+                + blackboardPromise(blackboardEnabled);
 
         Function<SubAgentRequest, String> fn = request -> execute(
                 agentName, agentProvider, request.message());
@@ -83,11 +115,27 @@ public class SubAgentTool {
         return createDynamic(DEFAULT_DYNAMIC_DESCRIPTION, agentFactory);
     }
 
+    /**
+     * 创建动态子 Agent 工具（spawn_subagent，不承诺黑板落行）。
+     *
+     * <p>父 Agent 启用黑板时用带 {@code blackboardEnabled} 的重载传 true，让工具描述同步承诺落行。
+     */
     public static ToolCallback createDynamic(String description,
                                              Function<DynamicSubAgentRequest, ReactAgent.Builder> agentFactory) {
+        return createDynamic(description, agentFactory, false);
+    }
+
+    /**
+     * 创建动态子 Agent 工具（spawn_subagent，可指定黑板状态）。
+     * blackboardEnabled=false 时描述不承诺落黑板，避免让 LLM 相信一个不存在的机制。
+     */
+    public static ToolCallback createDynamic(String description,
+                                             Function<DynamicSubAgentRequest, ReactAgent.Builder> agentFactory,
+                                             boolean blackboardEnabled) {
         String toolDescription = description
                 + "。name 为子 Agent 名称，task 为任务描述；"
-                + "name 是子 Agent 的唯一标识：续接之前同名子 Agent 的会话（保留记忆）用相同 name，另起全新会话用新 name。";
+                + "name 是子 Agent 的唯一标识：续接之前同名子 Agent 的会话（保留记忆）用相同 name，另起全新会话用新 name；"
+                + blackboardPromise(blackboardEnabled);
 
         Function<DynamicSubAgentRequest, String> fn = request -> executeDynamic(agentFactory, request);
 
@@ -115,8 +163,11 @@ public class SubAgentTool {
             builder.instructions(task);
         }
         ReactAgent subAgent = builder.build();
-        // 自动补子 Agent 身份：agentKey 默认取 name（调用方已显式指定则保留）
-        subAgent.configureAsSubAgent(null, null, ContextHolder.getParentTracer());
+        // 自动补子 Agent 身份：agentKey 默认取 name（调用方已显式指定则保留）；
+        // 继承父的任务黑板 store（可空）：运行时经 ToolContext 供查询工具使用；
+        // 查询工具是否可用取决于调用方是否注册了 TaskBoardTools
+        subAgent.configureAsSubAgent(null, null, ContextHolder.getParentTracer(),
+                ContextHolder.getTaskBoardStore());
         return runSubAgent(agentName, subAgent, task,
                 ContextHolder.getChildSnapshot());
     }
@@ -131,7 +182,7 @@ public class SubAgentTool {
     }
 
     /**
-     * 统一执行子 Agent（新建或续跑）：配置父子溯源 → 合规检查 → 中断注册 → 执行 → 注销。
+     * 统一执行子 Agent（新建或续跑）：配置父子溯源 → 合规检查 → 中断注册 → 执行 → 结果落黑板 → 注销。
      * child 非空走快照续跑，否则按父 sink 是否为空分流式/非流式。
      */
     private static String runSubAgent(String agentName, ReactAgent subAgent, String message,
@@ -149,19 +200,53 @@ public class SubAgentTool {
         if (conversationId != null && parentToolCallId != null) {
             SubAgentInterruptRegistry.register(conversationId, parentToolCallId, subAgent.getTaskManager());
         }
+        TaskBoardStore boardStore = ContextHolder.getTaskBoardStore();
         try {
             if (child != null) {
-                return resumeStreaming(agentName, subAgent, child, ContextHolder.getSink());
+                return recordResult(boardStore, conversationId, agentName, message,
+                        resumeStreaming(agentName, subAgent, child, ContextHolder.getSink()),
+                        TaskBoardRecord.Status.completed);
             }
             Sinks.Many<AgentStreamEvent> parentSink = ContextHolder.getSink();
-            return (parentSink != null)
-                    ? executeStreaming(agentName, subAgent, message, params, parentSink)
-                    : executeBlocking(subAgent, message, params);
+            if (parentSink != null) {
+                return recordResult(boardStore, conversationId, agentName, message,
+                        executeStreaming(agentName, subAgent, message, params, parentSink),
+                        TaskBoardRecord.Status.completed);
+            }
+            Outcome outcome = executeBlocking(subAgent, message, params);
+            if (outcome.status() != null) {
+                // Paused（中断）不由黑板记录，master 的暂停快照统一管理
+                recordResult(boardStore, conversationId, agentName, message,
+                        outcome.text(), outcome.status());
+            }
+            return outcome.text();
+        } catch (RuntimeException e) {
+            recordResult(boardStore, conversationId, agentName, message,
+                    "执行异常：" + e.getMessage(), TaskBoardRecord.Status.failed);
+            throw e;
         } finally {
             if (conversationId != null && parentToolCallId != null) {
                 SubAgentInterruptRegistry.unregister(conversationId, parentToolCallId);
             }
         }
+    }
+
+    /**
+     * 委派结果落黑板（owner=子Agent名），返回原结果。
+     * 黑板是旁路，content 兜底空串避免 NOT NULL 列写入失败，存储抛错也只告警、不阻断委派返回。
+     */
+    private static String recordResult(TaskBoardStore store, String conversationId, String agentName,
+                                       String content, String result,
+                                       TaskBoardRecord.Status status) {
+        if (store != null) {
+            try {
+                store.recordDelegationResult(conversationId, agentName,
+                        content != null ? content : "", result, status);
+            } catch (Exception e) {
+                log.warn("[TaskBoard] 委派结果写入失败: conversationId={}, agent={}", conversationId, agentName, e);
+            }
+        }
+        return result;
     }
 
     /**
@@ -181,7 +266,7 @@ public class SubAgentTool {
     }
 
     /**
-     * 收集子 Agent 流式输出：事件打 source 转发到父 Sink，文本聚合为结果。
+     * 收集子 Agent 流式输出：事件打 source 转发到父 Sink，最终答案（Text 事件流）聚合为结果。
      * Paused 不转发（子 Agent 中断状态由 master 统一管理，master 的 Paused 已含 children）。
      */
     private static String collectStream(String agentName, Flux<AgentStreamEvent> stream,
@@ -200,28 +285,33 @@ public class SubAgentTool {
                 .doOnNext(result::append)
                 .blockLast();
 
-        log.debug("SubAgent[{}] {} completed, subAgentId={}", agentName, phase, subAgentId);
+        log.debug("SubAgent[{}] {} completed, subAgentId={}, resultChars={}",
+                agentName, phase, subAgentId, result.length());
         return result.toString();
     }
 
     /**
-     * 非流式执行：子 Agent call，直接返回结果。
+     * 非流式执行：子 Agent call，返回结果文本与状态（Paused 时 status 为 null，黑板不记录）。
      */
-    private static String executeBlocking(ReactAgent subAgent, String message,
-                                          RunnableParams params) {
+    private static Outcome executeBlocking(ReactAgent subAgent, String message,
+                                           RunnableParams params) {
         log.debug("SubAgent blocking execution started");
 
         AgentResult agentResult = subAgent.callForResult(message, params);
         if (agentResult instanceof AgentResult.Completed c) {
-            return c.answer();
+            return new Outcome(c.answer(), TaskBoardRecord.Status.completed);
         }
         if (agentResult instanceof AgentResult.Failed f) {
-            return "SubAgent 执行失败：" + f.error();
+            return new Outcome("SubAgent 执行失败：" + f.error(), TaskBoardRecord.Status.failed);
         }
         if (agentResult instanceof AgentResult.Paused) {
-            return "SubAgent 执行被中断";
+            return new Outcome("SubAgent 执行被中断", null);
         }
-        return "SubAgent 执行异常：未知结果类型";
+        return new Outcome("SubAgent 执行异常：未知结果类型", TaskBoardRecord.Status.failed);
+    }
+
+    /** 非流式执行结果：text 为工具返回值，status 供黑板记录（null 表示不记录）。 */
+    private record Outcome(String text, TaskBoardRecord.Status status) {
     }
 
     /**
@@ -290,6 +380,7 @@ public class SubAgentTool {
         private static final ThreadLocal<String> PARENT_TOOL_CALL_ID = new ThreadLocal<>();
         private static final ThreadLocal<PauseState> CHILD_SNAPSHOT = new ThreadLocal<>();
         private static final ThreadLocal<Tracer> PARENT_TRACER = new ThreadLocal<>();
+        private static final ThreadLocal<TaskBoardStore> TASK_BOARD_STORE = new ThreadLocal<>();
 
         public static void set(Sinks.Many<AgentStreamEvent> sink, RunnableParams params,
                                String parentSessionId, String parentToolCallId) {
@@ -309,6 +400,14 @@ public class SubAgentTool {
 
         public static Tracer getParentTracer() {
             return PARENT_TRACER.get();
+        }
+
+        public static void setTaskBoardStore(TaskBoardStore store) {
+            TASK_BOARD_STORE.set(store);
+        }
+
+        public static TaskBoardStore getTaskBoardStore() {
+            return TASK_BOARD_STORE.get();
         }
 
         public static PauseState getChildSnapshot() {
@@ -338,6 +437,7 @@ public class SubAgentTool {
             PARENT_TOOL_CALL_ID.remove();
             CHILD_SNAPSHOT.remove();
             PARENT_TRACER.remove();
+            TASK_BOARD_STORE.remove();
         }
     }
 
@@ -365,6 +465,7 @@ public class SubAgentTool {
             String parentSessionId = null;
             String parentToolCallId = null;
             PauseState childSnapshot = null;
+            TaskBoardStore taskBoardStore = null;
             if (toolContext != null && toolContext.getContext() != null) {
                 Object sinkObj = toolContext.getContext().get("eventSink");
                 if (sinkObj instanceof Sinks.Many) {
@@ -386,11 +487,16 @@ public class SubAgentTool {
                 if (childObj instanceof PauseState child) {
                     childSnapshot = child;
                 }
+                Object storeObj = toolContext.getContext().get(TaskBoardTools.STORE_KEY);
+                if (storeObj instanceof TaskBoardStore store) {
+                    taskBoardStore = store;
+                }
             }
             try {
                 ContextHolder.set(sink, params, parentSessionId, parentToolCallId);
                 ContextHolder.setChildSnapshot(childSnapshot);
                 ContextHolder.setParentTracer(parentTracer);
+                ContextHolder.setTaskBoardStore(taskBoardStore);
                 return delegate.call(toolInput, toolContext);
             } finally {
                 ContextHolder.clear();
@@ -403,8 +509,13 @@ public class SubAgentTool {
         }
 
         @Override
-        public org.springframework.ai.tool.definition.ToolDefinition getToolDefinition() {
+        public ToolDefinition getToolDefinition() {
             return delegate.getToolDefinition();
+        }
+
+        @Override
+        public ToolMetadata getToolMetadata() {
+            return delegate.getToolMetadata();
         }
     }
 
@@ -413,17 +524,12 @@ public class SubAgentTool {
     /**
      * SubAgent 工具的输入参数。
      */
-    public record SubAgentRequest(
-            String message
-    ) {
+    public record SubAgentRequest(String message) {
     }
 
     /**
      * 动态子 Agent 工具的输入参数：名字（作为 agentKey）+ 任务描述。
      */
-    public record DynamicSubAgentRequest(
-            String name,
-            String task
-    ) {
+    public record DynamicSubAgentRequest(String name, String task) {
     }
 }

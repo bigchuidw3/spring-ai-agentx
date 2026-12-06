@@ -11,6 +11,8 @@ import com.agentx.ai.core.model.PendingToolCall;
 import com.agentx.ai.core.model.RunnableParams;
 import com.agentx.ai.core.prompt.PromptConstants;
 import com.agentx.ai.core.stage.AgentRuntimeContext;
+import com.agentx.ai.core.task.TaskBoardStore;
+import com.agentx.ai.core.task.TaskBoardTools;
 import com.alibaba.fastjson2.JSON;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -58,7 +60,8 @@ public class ToolCallExecutor {
     /** 不参与工具结果源头卸载的工具：自带分页或返回天然小，卸载反而造成「读 → 卸载 → 取回」循环。 */
     private static final Set<String> EVICTION_EXCLUDED_TOOLS = Set.of(
             "context_reload", "read_file", "write_file", "edit_file",
-            "list_files", "glob_files", "grep", "TodoWrite");
+            "list_files", "glob_files", "grep", "TodoWrite",
+            "list_tasks", "get_task");
 
     private final Map<String, ToolCallback> toolMap;
     private final ObjectMapper objectMapper;
@@ -66,16 +69,19 @@ public class ToolCallExecutor {
     private final HookManager hookManager;
     private final OffloadStore offloadStore;
     private final int toolResultEvictionTokens;
+    private final TaskBoardStore taskBoardStore;
 
     public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
                             String askUserToolName, HookManager hookManager,
-                            OffloadStore offloadStore, int toolResultEvictionTokens) {
+                            OffloadStore offloadStore, int toolResultEvictionTokens,
+                            TaskBoardStore taskBoardStore) {
         this.toolMap = toolMap;
         this.objectMapper = objectMapper;
         this.askUserToolName = askUserToolName;
         this.hookManager = hookManager;
         this.offloadStore = offloadStore;
         this.toolResultEvictionTokens = toolResultEvictionTokens;
+        this.taskBoardStore = taskBoardStore;
     }
 
     /**
@@ -577,6 +583,9 @@ public class ToolCallExecutor {
         }
         if (childSnapshot != null) {
             context.put("subAgentChildSnapshot", childSnapshot);
+        }
+        if (taskBoardStore != null) {
+            context.put(TaskBoardTools.STORE_KEY, taskBoardStore);
         }
         return new ToolContext(context);
     }

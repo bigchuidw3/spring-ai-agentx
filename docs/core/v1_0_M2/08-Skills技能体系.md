@@ -64,7 +64,7 @@ ToolCallback[] skillsTools = new ToolCallback[]{
 
 ## Skills 目录结构
 
-Skills 基于 Claude Code 的 Skills 规范，每个 Skill 是一个包含 `SKILL.md` 的目录：
+Skills 采用目录式组织，每个 Skill 是一个包含 `SKILL.md` 的目录：
 
 ```
 skills/

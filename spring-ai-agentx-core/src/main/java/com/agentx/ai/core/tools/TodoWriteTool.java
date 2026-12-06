@@ -8,10 +8,10 @@ import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 
 /**
- * 任务列表管理工具，灵感来源于 Claude Code 的 TodoWrite。
- * <p>
- * 使 AI 智能体能创建、追踪和更新任务列表，将隐式规划转为显式、可观测的工作流。
- * 校验规则：所有任务必须有有效的 content、activeForm 和 status，允许多个任务并发 in_progress。
+ * 任务列表管理工具 — 引导 LLM 创建、跟踪多步骤任务的执行清单（纯行为工具，不持久化）。
+ *
+ * <p>任务规划存在于 master 的会话上下文中即可；跨智能体的执行结果共享由任务黑板
+ * （{@code TaskBoardStore} + list_tasks / get_task）承担，两者职责互不重叠。
  *
  * @author Christian Tzolov (original), bigchui (adapted)
  */
@@ -41,24 +41,6 @@ public class TodoWriteTool {
 		- 允许多个任务同时处于 in_progress（并发执行子任务时）
 		- content 和 activeForm 不能为空
 		- 状态值必须是 pending、in_progress 或 completed
-
-		## 参数说明
-		每个任务项包含：
-		- content：祈使形式，描述需要做什么（如"运行测试"）
-		- activeForm：现在进行时形式，执行时显示（如"正在运行测试"）
-		- status：pending（未开始）、in_progress（执行中）、completed（已完成）
-
-		## 示例
-		<example>
-		用户：帮我添加深色模式开关，完成后运行测试
-		助手：
-		1. 调用 TodoWrite 创建列表：[添加深色模式开关(pending), 实现主题切换(pending), 运行测试(pending)]
-		2. 调用 TodoWrite 标记：[添加深色模式开关(in_progress), 实现主题切换(pending), 运行测试(pending)]
-		3. 执行添加开关的操作
-		4. 调用 TodoWrite 更新：[添加深色模式开关(completed), 实现主题切换(in_progress), 运行测试(pending)]
-		5. 执行主题切换操作
-		6. 以此类推，逐步完成所有任务
-		</example>
 		""")
 	public String todoWrite(
 			@ToolParam(description = "任务列表，包含所有任务的当前状态") List<TodoItem> todos) { // @formatter:on
@@ -86,8 +68,8 @@ public class TodoWriteTool {
 						+ "所有任务必须提供 activeForm（现在进行时形式）。");
 			}
 			if (item.status() == null) {
-				throw new IllegalArgumentException("索引 " + i
-						+ " 处的任务 status 为 null，状态必须是 pending、in_progress 或 completed 之一。");
+				throw new IllegalArgumentException("索引 " + i + " 处的任务 status 为 null，"
+						+ "状态必须是 pending、in_progress 或 completed 之一。");
 			}
 		}
 	}
@@ -106,9 +88,7 @@ public class TodoWriteTool {
 
 	// ==================== 工厂方法 ====================
 
-	/**
-	 * 创建 TodoWriteTool。
-	 */
+	/** 创建 TodoWriteTool（纯行为工具，无外部依赖）。 */
 	public static ToolCallback[] create() {
 		return ToolCallbacks.from(new TodoWriteTool());
 	}
