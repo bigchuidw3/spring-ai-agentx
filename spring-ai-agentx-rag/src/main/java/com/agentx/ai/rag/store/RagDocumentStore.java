@@ -36,11 +36,13 @@ public final class RagDocumentStore {
 
     private final VectorStore vectorStore;
     private final DocumentStore documentStore;
+    private final KeywordStore keywordStore;
     private final int embeddingBatchSize;
 
     private RagDocumentStore(Builder builder) {
         this.vectorStore = builder.vectorStore;
         this.documentStore = builder.documentStore;
+        this.keywordStore = builder.keywordStore;
         this.embeddingBatchSize = builder.embeddingBatchSize;
     }
 
@@ -85,6 +87,9 @@ public final class RagDocumentStore {
             for (List<Document> batch : partition(embedChunks, embeddingBatchSize)) {
                 vectorStore.add(batch);
             }
+            if (keywordStore != null) {
+                keywordStore.save(embedChunks);
+            }
         }
 
         if (!parentChunks.isEmpty()) {
@@ -109,6 +114,9 @@ public final class RagDocumentStore {
                 .build());
         if (documentStore != null) {
             documentStore.deleteByDocumentId(documentId);
+        }
+        if (keywordStore != null) {
+            keywordStore.deleteByDocumentId(documentId);
         }
     }
 
@@ -151,6 +159,7 @@ public final class RagDocumentStore {
 
         private VectorStore vectorStore;
         private DocumentStore documentStore;
+        private KeywordStore keywordStore;
         private int embeddingBatchSize = DEFAULT_EMBEDDING_BATCH_SIZE;
 
         public Builder vectorStore(VectorStore vectorStore) {
@@ -160,6 +169,14 @@ public final class RagDocumentStore {
 
         public Builder documentStore(DocumentStore documentStore) {
             this.documentStore = documentStore;
+            return this;
+        }
+
+        /**
+         * 配置后子块同步写入关键词索引，支撑混合检索。
+         */
+        public Builder keywordStore(KeywordStore keywordStore) {
+            this.keywordStore = keywordStore;
             return this;
         }
 

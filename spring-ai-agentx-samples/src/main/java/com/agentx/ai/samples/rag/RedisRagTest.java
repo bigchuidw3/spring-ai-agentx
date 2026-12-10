@@ -41,8 +41,8 @@ public class RedisRagTest {
     private static final Path DEFAULT_SAMPLE_FILE = Path.of(
             "C:\\Users\\Lenovo\\Desktop\\notes\\new\\tc\\25-执行验证工具-台词.md");
 
-    private static final String REDIS_HOST = "192.168.113.52";
-    private static final int REDIS_PORT = 6399;
+    private static final String REDIS_HOST = "127.0.0.1";
+    private static final int REDIS_PORT = 6379;
 
     public static void main(String[] args) throws Exception {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
@@ -62,7 +62,7 @@ public class RedisRagTest {
         JedisPooled jedis = new JedisPooled(new HostAndPort(REDIS_HOST, REDIS_PORT), jedisConfig);
         RedisVectorStore vectorStore = RedisVectorStore.builder(jedis, TestConfig.createEmbeddingModel())
                 .indexName("agentx-rag-vector")
-                .prefix("rag:")
+                .prefix("agentx:rag:vector:")
                 .metadataFields(RedisVectorStore.MetadataField.tag(MetadataKeys.DOCUMENT_ID))
                 .initializeSchema(true)
                 .build();

@@ -5,7 +5,6 @@ import com.agentx.ai.core.model.RunnableParams;
 import com.agentx.ai.core.model.ThinkingMode;
 import com.agentx.ai.rag.asset.MinioDocumentAssetStore;
 import com.agentx.ai.rag.common.DocumentIdGenerator;
-import com.agentx.ai.rag.common.MetadataKeys;
 import com.agentx.ai.rag.parser.mineru.MineruDocumentParser;
 import com.agentx.ai.rag.pipeline.DefaultRagPipeline;
 import com.agentx.ai.rag.pipeline.RagPipeline;
@@ -58,11 +57,11 @@ public class RagRedisRetrieveTest {
     private static final Path DEFAULT_SAMPLE_FILE = Path.of(
             "D:\\download\\✅Claude Code中如何使用Skills.docx");
 
-    private static final String REDIS_HOST = "192.168.113.52";
-    private static final int REDIS_PORT = 6399;
-    private static final String REDIS_PASSWORD = "8uhb*UHB";
+    private static final String REDIS_HOST = "127.0.0.1";
+    private static final int REDIS_PORT = 6379;
+    private static final String REDIS_PASSWORD = "123456";
 
-    private static final String MINIO_ENDPOINT = "http://192.168.113.52:19000";
+    private static final String MINIO_ENDPOINT = "http://127.0.0.1:9000";
     private static final String MINIO_ACCESS_KEY = "minioadmin";
     private static final String MINIO_SECRET_KEY = "minioadmin";
     private static final String MINIO_BUCKET = "rag-assets";
@@ -73,17 +72,22 @@ public class RagRedisRetrieveTest {
     private static final String DOC_TYPE = "docType";
     private static final String DOC_TYPE_VALUE = "demo";
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
 
         Path sampleFile = args.length > 0 ? Path.of(args[0]) : DEFAULT_SAMPLE_FILE;
 
         // 1 = 建索引，2 = 检索问答
         int testNumber = 2;
-        if (testNumber == 1) {
-            indexDocuments(sampleFile);
-        } else {
-            retrieve(sampleFile);
+        try {
+            if (testNumber == 1) {
+                indexDocuments(sampleFile);
+            } else {
+                retrieve(sampleFile);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+            System.exit(1);
         }
         // Lettuce/HikariCP 的非守护线程会阻止 JVM 退出，测试类直接结束进程
         System.exit(0);
@@ -115,6 +119,7 @@ public class RagRedisRetrieveTest {
         System.out.printf("分块完成：共 %d 个块%n", chunks.size());
 
         // 3. 持久化：子块向量化 + 父块原文，全进 Redis，统一注入 docType 自定义元数据
+        // 写入侧：索引不存在则创建
         VectorStore vectorStore = createRedisVectorStore();
         RedisDocumentStore parentStore = new RedisDocumentStore(createStringRedisTemplate());
         RagDocumentStore documentStore = RagDocumentStore.builder()
@@ -132,7 +137,8 @@ public class RagRedisRetrieveTest {
     static void retrieve(Path sampleFile) throws Exception {
         TestConfig.printTestHeader("RAG Redis Retrieve");
 
-        VectorStore vectorStore = createRedisVectorStore();
+        // 检索侧：只连已有索引，缺失直接报错，不在检索请求里建索引
+        VectorStore vectorStore = connectRedisVectorStore();
         RedisDocumentStore parentStore = new RedisDocumentStore(createStringRedisTemplate());
 
         // 组装内置 Pipeline：全量查询增强（压缩 → HyDE + 多查询扩展）→ 父子检索
@@ -184,15 +190,24 @@ public class RagRedisRetrieveTest {
     }
 
     private static RedisVectorStore createRedisVectorStore() {
+        return RedisVectorStores.create(createJedis(), TestConfig.createEmbeddingModel(),
+                RedisVectorStores.DEFAULT_INDEX_NAME, RedisVectorStores.DEFAULT_PREFIX,
+                RedisVectorStore.MetadataField.tag(DOC_TYPE));
+    }
+
+    private static RedisVectorStore connectRedisVectorStore() {
+        return RedisVectorStores.connect(createJedis(), TestConfig.createEmbeddingModel(),
+                RedisVectorStores.DEFAULT_INDEX_NAME, RedisVectorStores.DEFAULT_PREFIX,
+                RedisVectorStore.MetadataField.tag(DOC_TYPE));
+    }
+
+    private static JedisPooled createJedis() {
         DefaultJedisClientConfig jedisConfig = DefaultJedisClientConfig.builder()
                 .password(REDIS_PASSWORD)
                 .connectionTimeoutMillis(10000)
-                .socketTimeoutMillis(10000)
+                .socketTimeoutMillis(30000)
                 .build();
-        JedisPooled jedis = new JedisPooled(new HostAndPort(REDIS_HOST, REDIS_PORT), jedisConfig);
-        return RedisVectorStores.create(jedis, TestConfig.createEmbeddingModel(),
-                RedisVectorStores.DEFAULT_INDEX_NAME, RedisVectorStores.DEFAULT_PREFIX,
-                RedisVectorStore.MetadataField.tag(DOC_TYPE));
+        return new JedisPooled(new HostAndPort(REDIS_HOST, REDIS_PORT), jedisConfig);
     }
 
     private static StringRedisTemplate createStringRedisTemplate() {

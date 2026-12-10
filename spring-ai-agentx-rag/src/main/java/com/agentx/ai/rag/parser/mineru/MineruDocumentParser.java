@@ -9,6 +9,7 @@ import com.agentx.ai.rag.parser.DocumentParser;
 import com.agentx.ai.rag.parser.ParsedDocument;
 import com.agentx.ai.rag.parser.image.ChatModelImageDescriber;
 import com.agentx.ai.rag.parser.image.ImageDescriber;
+import com.agentx.ai.rag.parser.image.ImagePostProcessor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.ai.chat.model.ChatModel;
 
@@ -27,6 +28,9 @@ import java.util.UUID;
  * <p>适合 PDF、Office、图片和 HTML 中的复杂版式、表格、公式与图片混排场景。
  * 解析结果保留完整 Markdown，并额外输出图片内容块。
  *
+ * <p>纯文本类文件（txt、md 等）本身就是 MinerU 的目标产物，无需解析，
+ * 请使用 {@link com.agentx.ai.rag.parser.tika.TikaDocumentParser} 读取。
+ *
  * @author bigchui
  */
 public final class MineruDocumentParser implements DocumentParser {
@@ -44,14 +48,12 @@ public final class MineruDocumentParser implements DocumentParser {
             ".png", ".jpg", ".jpeg", ".jp2", ".webp", ".gif", ".bmp", ".heic", ".tif", ".tiff",
             // 网页
             ".html", ".htm", ".shtml",
-            // 纯文本
-            ".txt", ".md", ".markdown",
             // 电子书 / 富文本 / 其他
             ".epub", ".rtf", ".odt", ".ods", ".odp", ".csv", ".tsv");
 
     private final MineruClient client;
     private final MineruResultParser resultParser;
-    private final MineruImagePostProcessor imagePostProcessor;
+    private final ImagePostProcessor imagePostProcessor;
     private final MineruModelVersion modelVersion;
 
     private MineruDocumentParser(Builder builder) {
@@ -77,7 +79,7 @@ public final class MineruDocumentParser implements DocumentParser {
         );
         this.client = new MineruClient(config, objectMapper);
         this.resultParser = new MineruResultParser(objectMapper);
-        this.imagePostProcessor = new MineruImagePostProcessor(
+        this.imagePostProcessor = new ImagePostProcessor(
                 builder.assetStore,
                 imageDescriber(builder),
                 builder.imageWorkers

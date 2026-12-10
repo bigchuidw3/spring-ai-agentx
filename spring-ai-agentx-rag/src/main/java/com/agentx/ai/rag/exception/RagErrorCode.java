@@ -73,7 +73,17 @@ public enum RagErrorCode {
     /**
      * 检索器配置非法。
      */
-    RETRIEVER_CONFIG_INVALID("E4302");
+    RETRIEVER_CONFIG_INVALID("E4302"),
+
+    /**
+     * 关键词索引初始化失败或不存在。
+     */
+    KEYWORD_INIT_FAILED("E4303"),
+
+    /**
+     * 向量索引初始化失败或不存在。
+     */
+    VECTOR_INDEX_INIT_FAILED("E4304");
 
     private final String code;
 

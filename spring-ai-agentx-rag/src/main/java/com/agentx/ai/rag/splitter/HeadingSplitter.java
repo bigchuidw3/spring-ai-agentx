@@ -3,9 +3,7 @@ package com.agentx.ai.rag.splitter;
 import com.agentx.ai.rag.common.ChunkIdGenerator;
 import com.agentx.ai.rag.common.ChunkRole;
 import com.agentx.ai.rag.common.ContentType;
-import com.agentx.ai.rag.common.ImageReferences;
 import com.agentx.ai.rag.common.MetadataKeys;
-import com.agentx.ai.rag.common.TableReferences;
 import com.agentx.ai.rag.common.UuidChunkIdGenerator;
 import com.agentx.ai.rag.exception.RagErrorCode;
 import com.agentx.ai.rag.exception.RagException;
@@ -107,9 +105,21 @@ public final class HeadingSplitter extends TextSplitter {
         ensureSourceMetadata(baseMetadata, document);
         baseMetadata.putIfAbsent(MetadataKeys.CONTENT_TYPE, ContentType.TEXT.code());
 
+        List<HeadingSection> sections = parseSections(document.getText());
+        if (sections.stream().noneMatch(section -> section.heading() != null)) {
+            log.warn("[RAG切块] 未识别到标题（maxHeadingLevel={}），整篇按单节处理，"
+                    + "父块按 maxParentSize={} 硬切；若源文档有标题结构，请检查解析产物是否保留了 Markdown # 标记",
+                    maxHeadingLevel, maxParentSize);
+        }
+
         List<Document> result = new ArrayList<>();
-        for (HeadingSection section : parseSections(document.getText())) {
+        for (HeadingSection section : sections) {
             result.addAll(splitSection(section, baseMetadata, document.getScore()));
+        }
+        if (!result.isEmpty()) {
+            long parents = result.stream().filter(d -> ChunkRole.PARENT.code()
+                    .equals(d.getMetadata().get(MetadataKeys.CHUNK_ROLE))).count();
+            log.info("[RAG切块完成] splitter=HeadingSplitter, 父块={}, 子块={}", parents, result.size() - parents);
         }
         return result;
     }
@@ -223,7 +233,7 @@ public final class HeadingSplitter extends TextSplitter {
 
     private Document buildDocument(String text, String id, Map<String, Object> metadata, Double score) {
         applyContentMetadata(metadata, text, chunkSize);
-        log.info("[RAG切块] role={}, chunkId={}, textLength={}",
+        log.debug("[RAG切块] role={}, chunkId={}, textLength={}",
                 metadata.get(MetadataKeys.CHUNK_ROLE), id, text.length());
         Document.Builder builder = Document.builder()
                 .id(id)

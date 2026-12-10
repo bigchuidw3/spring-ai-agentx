@@ -1,4 +1,4 @@
-package com.agentx.ai.rag.parser.mineru;
+package com.agentx.ai.rag.parser.image;
 
 import com.agentx.ai.rag.asset.DocumentAsset;
 import com.agentx.ai.rag.asset.DocumentAssetStore;
@@ -8,10 +8,6 @@ import com.agentx.ai.rag.exception.RagErrorCode;
 import com.agentx.ai.rag.exception.RagException;
 import com.agentx.ai.rag.parser.ParsedBlock;
 import com.agentx.ai.rag.parser.ParsedDocument;
-import com.agentx.ai.rag.parser.image.ImageDescription;
-import com.agentx.ai.rag.parser.image.ImageDescriptionRequest;
-import com.agentx.ai.rag.parser.image.ImageDescriber;
-import com.agentx.ai.rag.parser.image.ImageMediaTypes;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
@@ -19,39 +15,40 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 
 /**
- * MinerU 图片后处理器。
+ * 图片块后处理器。
  *
- * <p>负责把图片字节保存为长期资产、生成图片语义描述，并把两者写回 Markdown
- * 图片引用和 image block metadata。该类不负责 MinerU API 调用和文本分块。
+ * <p>负责把解析产出的图片块保存为长期资产、生成图片语义描述，并把两者写回
+ * Markdown 图片引用和 image block metadata。文本块保持原样，图片引用按
+ * sourceImagePath 匹配替换。该类不负责具体文件格式的解析。
  *
  * @author bigchui
  */
 @Slf4j
-final class MineruImagePostProcessor {
+public final class ImagePostProcessor {
 
     private final DocumentAssetStore assetStore;
     private final ImageDescriber imageDescriber;
     private final Semaphore describePermits;
 
-    MineruImagePostProcessor(DocumentAssetStore assetStore,
-                             ImageDescriber imageDescriber,
-                             int imageWorkers) {
+    public ImagePostProcessor(DocumentAssetStore assetStore,
+                              ImageDescriber imageDescriber,
+                              int imageWorkers) {
         this.assetStore = assetStore;
         this.imageDescriber = imageDescriber;
         this.describePermits = new Semaphore(imageWorkers);
     }
 
-    ParsedDocument process(String assetScope, ParsedDocument document) {
+    public ParsedDocument process(String assetScope, ParsedDocument document) {
         Objects.requireNonNull(document, "document");
         Objects.requireNonNull(assetScope, "assetScope");
-        log.debug("MinerU 图片后处理开始: blocks={}, imageUnderstanding={}",
+        log.debug("图片后处理开始: blocks={}, imageUnderstanding={}",
                 document.blocks().size(), imageDescriber != null);
 
         Map<String, ProcessedImage> images = new LinkedHashMap<>();
@@ -92,7 +89,7 @@ final class MineruImagePostProcessor {
         }
 
         List<ParsedBlock> rewrittenBlocks = rewriteMarkdownImages(blocks, images);
-        log.debug("MinerU 图片后处理完成: processedImages={}", processedImages.size());
+        log.debug("图片后处理完成: processedImages={}", processedImages.size());
         return new ParsedDocument(
                 document.fileName(),
                 rewrittenBlocks,

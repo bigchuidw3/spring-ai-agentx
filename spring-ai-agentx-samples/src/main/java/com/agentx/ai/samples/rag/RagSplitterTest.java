@@ -245,18 +245,6 @@ public class RagSplitterTest {
         }
     }
 
-    private static String preview(String value, int maxLength) {
-        String normalized = normalizeWhitespace(value);
-        if (normalized.codePointCount(0, normalized.length()) <= maxLength) {
-            return normalized;
-        }
-        return normalized.substring(0, normalized.offsetByCodePoints(0, maxLength)) + "...";
-    }
-
-    private static String normalizeWhitespace(String value) {
-        return value.replaceAll("\\s+", " ").trim();
-    }
-
     private static void requireState(boolean condition, String message) {
         if (!condition) {
             throw new IllegalStateException(message);

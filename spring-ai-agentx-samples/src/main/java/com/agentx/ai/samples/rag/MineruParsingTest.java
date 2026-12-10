@@ -2,7 +2,6 @@ package com.agentx.ai.samples.rag;
 
 import com.agentx.ai.rag.asset.LocalDocumentAssetStore;
 import com.agentx.ai.rag.common.ContentType;
-import com.agentx.ai.rag.common.ImageReferences;
 import com.agentx.ai.rag.common.MetadataKeys;
 import com.agentx.ai.rag.parser.DocumentParser;
 import com.agentx.ai.rag.parser.ParsedBlock;
@@ -21,7 +20,6 @@ import java.io.FileOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;

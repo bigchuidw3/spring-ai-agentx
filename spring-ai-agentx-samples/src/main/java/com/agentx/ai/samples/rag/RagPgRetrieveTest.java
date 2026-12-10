@@ -56,11 +56,11 @@ public class RagPgRetrieveTest {
 
     private static final String PG_VECTOR_TABLE = "agentx_rag_vector";
 
-    private static final String REDIS_HOST = "192.168.113.52";
-    private static final int REDIS_PORT = 6399;
-    private static final String REDIS_PASSWORD = "8uhb*UHB";
+    private static final String REDIS_HOST = "127.0.0.1";
+    private static final int REDIS_PORT = 6379;
+    private static final String REDIS_PASSWORD = "123456";
 
-    private static final String MINIO_ENDPOINT = "http://192.168.113.52:19000";
+    private static final String MINIO_ENDPOINT = "http://127.0.0.1:9000";
     private static final String MINIO_ACCESS_KEY = "minioadmin";
     private static final String MINIO_SECRET_KEY = "minioadmin";
     private static final String MINIO_BUCKET = "rag-assets";
@@ -71,17 +71,22 @@ public class RagPgRetrieveTest {
     private static final String DOC_TYPE = "docType";
     private static final String DOC_TYPE_VALUE = "demo";
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
 
         Path sampleFile = args.length > 0 ? Path.of(args[0]) : DEFAULT_SAMPLE_FILE;
 
         // 1 = 建索引，2 = 检索问答
         int testNumber = 2;
-        if (testNumber == 1) {
-            indexDocuments(sampleFile);
-        } else {
-            retrieve(sampleFile);
+        try {
+            if (testNumber == 1) {
+                indexDocuments(sampleFile);
+            } else {
+                retrieve(sampleFile);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+            System.exit(1);
         }
         // Lettuce/HikariCP 的非守护线程会阻止 JVM 退出，测试类直接结束进程
         System.exit(0);

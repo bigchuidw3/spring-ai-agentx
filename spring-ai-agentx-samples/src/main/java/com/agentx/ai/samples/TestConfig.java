@@ -139,7 +139,7 @@ public final class TestConfig {
 
     public static ChatModel createMultimodalChatModel() {
         OpenAiChatOptions opts = new OpenAiChatOptions();
-        opts.setModel(s("multimodal.model", "qwen-vl-plus"));
+        opts.setModel(s("multimodal.model", "qwen3-vl-plus"));
         opts.setTemperature(0.2);
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
@@ -310,9 +310,9 @@ public final class TestConfig {
     public static DataSource createPgDataSource() {
         HikariDataSource ds = new HikariDataSource();
         ds.setJdbcUrl(String.format("jdbc:postgresql://%s:%d/%s",
-                s("pg.host", "192.168.113.52"),
-                si("pg.port", 5433),
-                s("pg.database", "vector_store")));
+                s("pg.host", "127.0.0.1"),
+                si("pg.port", 5432),
+                s("pg.database", "vectordb")));
         ds.setUsername(s("pg.user", "postgres"));
         ds.setPassword(s("pg.password", "postgres"));
         ds.setDriverClassName("org.postgresql.Driver");

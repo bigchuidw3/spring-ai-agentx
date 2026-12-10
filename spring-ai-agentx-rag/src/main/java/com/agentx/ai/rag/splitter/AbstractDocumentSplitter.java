@@ -230,9 +230,11 @@ public abstract class AbstractDocumentSplitter extends TextSplitter {
             metadata.remove(SPRING_PARENT_DOCUMENT_ID);
 
             result.add(buildDocument(chunk.getText(), chunkId, metadata, chunk.getScore()));
-            log.info("[RAG切块] splitter={}, chunkIndex={}/{}, chunkId={}, textLength={}",
+            log.debug("[RAG切块] splitter={}, chunkIndex={}/{}, chunkId={}, textLength={}",
                     getClass().getSimpleName(), chunkIndex, chunkTotal, chunkId, chunk.getText().length());
         }
+        log.info("[RAG切块完成] splitter={}, 块数={}, groupId={}",
+                getClass().getSimpleName(), chunkTotal, chunkGroupId);
         return result;
     }
 

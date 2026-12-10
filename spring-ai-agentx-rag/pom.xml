@@ -63,6 +63,14 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- jieba-analysis (optional - for JiebaTokenizer) -->
+        <dependency>
+            <groupId>com.huaban</groupId>
+            <artifactId>jieba-analysis</artifactId>
+            <version>1.0.2</version>
+            <optional>true</optional>
+        </dependency>
+
         <!-- MinIO (optional - for MinioDocumentAssetStore) -->
         <dependency>
             <groupId>io.minio</groupId>

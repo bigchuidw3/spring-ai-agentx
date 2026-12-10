@@ -43,17 +43,22 @@ public class RagDocumentStoreTest {
 
     private static final String RAG_VECTOR_TABLE = "agentx_rag_vector";
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
 
         Path sampleFile = args.length > 0 ? Path.of(args[0]) : DEFAULT_SAMPLE_FILE;
         TestConfig.printTestHeader("RAG Document Store Test #" + testNumber);
 
-        switch (testNumber) {
-            case 1 -> testIndexWithDocumentStore(sampleFile);
-            case 2 -> testIndexWithoutDocumentStore(sampleFile);
-            case 3 -> testDeleteByDocumentId(sampleFile);
-            default -> System.out.println("Unknown test number: " + testNumber);
+        try {
+            switch (testNumber) {
+                case 1 -> testIndexWithDocumentStore(sampleFile);
+                case 2 -> testIndexWithoutDocumentStore(sampleFile);
+                case 3 -> testDeleteByDocumentId(sampleFile);
+                default -> System.out.println("Unknown test number: " + testNumber);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+            System.exit(1);
         }
         // Lettuce/HikariCP 的非守护线程会阻止 JVM 退出，测试类直接结束进程
         System.exit(0);
