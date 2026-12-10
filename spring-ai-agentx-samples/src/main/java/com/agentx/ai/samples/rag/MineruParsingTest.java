@@ -43,8 +43,8 @@ public class MineruParsingTest {
 
     static int testNumber = 4;
 
-    private static final Path DEFAULT_SAMPLE_FILE = Path.of(
-            "D:\\download\\✅Claude Code中如何使用Skills.docx");
+    private static final Path DEFAULT_SAMPLE_FILE = Path.of(System.getProperty("user.home"),
+            "Downloads", "Claude Code Agent Skills 使用指南.docx");
 
     public static void main(String[] args) {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));

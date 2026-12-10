@@ -37,8 +37,8 @@ public class RagStoreTest {
 
     static int testNumber = 1;
 
-    private static final Path DEFAULT_SAMPLE_FILE = Path.of(
-            "C:\\Users\\Lenovo\\Desktop\\notes\\new\\tc\\25-执行验证工具-台词.md");
+    private static final Path DEFAULT_SAMPLE_FILE = Path.of(System.getProperty("user.home"),
+            "Downloads", "Claude Code Agent Skills 使用指南", "Claude Code Agent Skills 使用指南.md");
 
     public static void main(String[] args) throws Exception {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));

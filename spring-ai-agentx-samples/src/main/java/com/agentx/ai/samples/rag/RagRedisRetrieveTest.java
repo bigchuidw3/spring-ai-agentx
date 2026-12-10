@@ -54,8 +54,8 @@ import java.util.Map;
  */
 public class RagRedisRetrieveTest {
 
-    private static final Path DEFAULT_SAMPLE_FILE = Path.of(
-            "D:\\download\\✅Claude Code中如何使用Skills.docx");
+    private static final Path DEFAULT_SAMPLE_FILE = Path.of(System.getProperty("user.home"),
+            "Downloads", "Claude Code Agent Skills 使用指南.docx");
 
     private static final String REDIS_HOST = "127.0.0.1";
     private static final int REDIS_PORT = 6379;

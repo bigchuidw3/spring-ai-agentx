@@ -51,8 +51,8 @@ import java.util.Map;
  */
 public class RagPgRetrieveTest {
 
-    private static final Path DEFAULT_SAMPLE_FILE = Path.of(
-            "D:\\download\\✅Claude Code中如何使用Skills.docx");
+    private static final Path DEFAULT_SAMPLE_FILE = Path.of(System.getProperty("user.home"),
+            "Downloads", "Claude Code Agent Skills 使用指南.docx");
 
     private static final String PG_VECTOR_TABLE = "agentx_rag_vector";
 
@@ -147,7 +147,7 @@ public class RagPgRetrieveTest {
         FilterExpressionBuilder fb = new FilterExpressionBuilder();
         Filter.Expression filter = fb.and(
                 fb.eq(DOC_TYPE, DOC_TYPE_VALUE),
-                fb.eq(MetadataKeys.FILE_NAME, "✅Claude Code中如何使用Skills.docx")).build();
+                fb.eq(MetadataKeys.FILE_NAME, "Claude Code Agent Skills 使用指南.docx")).build();
 
         RagPipeline pipeline = DefaultRagPipeline.builder()
                 .queryTransformer(QueryTransformers.compression(queryChatModel))

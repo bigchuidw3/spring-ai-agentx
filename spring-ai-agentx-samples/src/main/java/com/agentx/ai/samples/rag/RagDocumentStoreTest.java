@@ -38,8 +38,8 @@ public class RagDocumentStoreTest {
 
     static int testNumber = 3;
 
-    private static final Path DEFAULT_SAMPLE_FILE = Path.of(
-            "C:\\Users\\Lenovo\\Desktop\\notes\\new\\tc\\25-执行验证工具-台词.md");
+    private static final Path DEFAULT_SAMPLE_FILE = Path.of(System.getProperty("user.home"),
+            "Downloads", "Claude Code Agent Skills 使用指南", "Claude Code Agent Skills 使用指南.md");
 
     private static final String RAG_VECTOR_TABLE = "agentx_rag_vector";
 
