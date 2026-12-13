@@ -1,6 +1,7 @@
 package com.agentx.ai.core.agent.internal;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.agentx.ai.core.background.BackgroundTaskRegistry;
 import com.agentx.ai.core.exception.AgentErrorCode;
 import com.agentx.ai.core.exception.AgentException;
 import com.agentx.ai.core.context.ContextCompactor;
@@ -66,6 +67,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Agent ReAct 循环执行器：多轮迭代调用 LLM、执行工具，直到产出最终答案或达到上限。
@@ -102,6 +104,15 @@ public class AgentLoopExecutor {
     private final SessionPersister sessionPersister;
     /** 消息分区归属：master / 子 agent 名。 */
     private final String agentKey;
+
+    /** 后台任务登记表（null 表示未启用延迟工具后台化），供会话空闲补投递判定使用。 */
+    private final BackgroundTaskRegistry backgroundRegistry;
+
+    /**
+     * 会话空闲补投递钩子（可选）：主轮正常结束后若仍有未投递的后台任务结果，触发宿主唤醒回调开唤醒轮。
+     * 与任务完成回调互补——完成回调覆盖「任务完成时会话空闲」，本钩子覆盖「任务完成时会话正忙」。
+     */
+    private final Consumer<String> streamEndWakeup;
 
     /**
      * 每次执行（stream/call）独立创建，跟踪当前轮阶段以支持用户主动中断。
@@ -173,12 +184,15 @@ public class AgentLoopExecutor {
         this.messageBuilder = new LoopMessageBuilder(
                 builder.instructions, builder.sessionMessageStore,
                 memoryInjector, builder.thinkingMode, builder.deferredToolRegistry,
-                hasTodoWrite, builder.enableSession, builder.agentKey);
+                hasTodoWrite, builder.enableSession, builder.agentKey,
+                builder.backgroundRegistry);
 
         // 工具调用执行器
         this.toolCallExecutor = new ToolCallExecutor(toolMap, new ObjectMapper(),
                 builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionTokens,
-                builder.taskBoardStore);
+                builder.taskBoardStore, builder.backgroundRegistry, builder.backgroundStageTimeoutMs);
+        this.backgroundRegistry = builder.backgroundRegistry;
+        this.streamEndWakeup = builder.streamEndWakeup;
     }
 
     public static Builder builder() {
@@ -213,6 +227,15 @@ public class AgentLoopExecutor {
         private OffloadStore offloadStore;
         private int toolResultEvictionTokens;
         private TaskBoardStore taskBoardStore;
+        private BackgroundTaskRegistry backgroundRegistry;
+        private long backgroundStageTimeoutMs;
+        private Consumer<String> streamEndWakeup;
+
+        /** 会话空闲补投递钩子：主轮正常结束且仍有未投递后台任务结果时触发（参数为 conversationId）。 */
+        public Builder streamEndWakeup(Consumer<String> v) {
+            this.streamEndWakeup = v;
+            return this;
+        }
 
         public Builder chatClient(ChatClient v) {
             this.chatClient = v;
@@ -276,6 +299,16 @@ public class AgentLoopExecutor {
 
         public Builder taskBoardStore(TaskBoardStore v) {
             this.taskBoardStore = v;
+            return this;
+        }
+
+        public Builder backgroundRegistry(BackgroundTaskRegistry v) {
+            this.backgroundRegistry = v;
+            return this;
+        }
+
+        public Builder backgroundStageTimeoutMs(long v) {
+            this.backgroundStageTimeoutMs = v;
             return this;
         }
 
@@ -424,7 +457,7 @@ public class AgentLoopExecutor {
                         case AgentStreamEvent.Thinking t -> think.append(t.content());
                         case AgentStreamEvent.Paused p -> pauseHolder[0] = p.state();
                         case AgentStreamEvent.Error e -> errorHolder[0] = e.message();
-                        // 工具调用轮清空 answer 和 think，只保留最后一轮（与 AgentScope 一致）
+                        // 工具调用轮会继续产出新文本，只保留最后一个工具轮之后的输出作为最终答案
                         case AgentStreamEvent.ToolStart ts -> {
                             answer.setLength(0);
                             think.setLength(0);
@@ -611,8 +644,6 @@ public class AgentLoopExecutor {
      */
     public Flux<AgentStreamEvent> stream(String query, RunnableParams params) {
         String conversationId = params != null ? params.getConversationId() : null;
-        BuiltMessages built = messageBuilder.buildInitialMessages(query, params);
-        List<Message> messages = built.messages();
 
         Sinks.Many<AgentStreamEvent> sink = new SerializedEventSink(
                 Sinks.many().unicast().onBackpressureBuffer());
@@ -626,24 +657,36 @@ public class AgentLoopExecutor {
             this.currentTask = taskInfo;
         }
 
-        AgentRuntimeContext execCtx = new AgentRuntimeContext(query, params);
-        execCtx.setAgentKey(agentKey);
-        execCtx.setNewMsgStartIndex(built.newMsgStartIndex());
-        execCtx.setOriginalMessagesSnapshot(new ArrayList<>(messages));
-        execCtx.setMessages(messages);
-        execCtx.setEmitter(sink::tryEmitNext);
-        sessionPersister.initSession(execCtx, params, query);
-        if (!hookManager.isEmpty()) {
-            hookManager.fireEvent(new BeforeCallEvent(execCtx));
+        // 注册成功后才构建消息：开场检查注入（登记表投递）发生在建消息阶段，
+        // 若先注入后注册失败，已投递的结果就永远丢失了
+        try {
+            BuiltMessages built = messageBuilder.buildInitialMessages(query, params);
+            List<Message> messages = built.messages();
+
+            AgentRuntimeContext execCtx = new AgentRuntimeContext(query, params);
+            execCtx.setAgentKey(agentKey);
+            execCtx.setNewMsgStartIndex(built.newMsgStartIndex());
+            execCtx.setOriginalMessagesSnapshot(new ArrayList<>(messages));
+            execCtx.setMessages(messages);
+            execCtx.setEmitter(sink::tryEmitNext);
+            sessionPersister.initSession(execCtx, params, query);
+            if (!hookManager.isEmpty()) {
+                hookManager.fireEvent(new BeforeCallEvent(execCtx));
+            }
+
+            AtomicLong roundCounter = new AtomicLong(0);
+
+            registerInterruptContext(messages, sink, params, query, execCtx, roundCounter);
+
+            scheduleRound(messages, sink, roundCounter, params, execCtx, query);
+
+            return wrapStreamFlux(sink, conversationId, messages, execCtx);
+        } catch (Throwable e) {
+            // 订阅未发生，并发槽只能在这里归还：建消息/落库/hook 等同步阶段抛异常时，
+            // 订阅侧 doFinally 永远不会执行，不归还则该会话从此全部 CONCURRENT_EXECUTION
+            releaseTaskSlot(conversationId);
+            throw e;
         }
-
-        AtomicLong roundCounter = new AtomicLong(0);
-
-        registerInterruptContext(messages, sink, params, query, execCtx, roundCounter);
-
-        scheduleRound(messages, sink, roundCounter, params, execCtx, query);
-
-        return wrapStreamFlux(sink, conversationId, messages, execCtx);
     }
 
     /**
@@ -674,46 +717,59 @@ public class AgentLoopExecutor {
         }
 
         // 子 Agent 续跑走正常工具执行路径（startRound 先流式续跑再调度 master 轮），sink 先行创建
-        List<AssistantMessage.ToolCall> pendingSubAgentCalls = new ArrayList<>();
-        Map<String, PauseState> childSnapshots = new HashMap<>();
-        List<Message> messages = buildResumeMessages(state, toolResults, resumeQuery,
-                pendingSubAgentCalls, childSnapshots);
+        try {
+            List<AssistantMessage.ToolCall> pendingSubAgentCalls = new ArrayList<>();
+            Map<String, PauseState> childSnapshots = new HashMap<>();
+            List<Message> messages = buildResumeMessages(state, toolResults, resumeQuery,
+                    pendingSubAgentCalls, childSnapshots);
 
-        // 中断恢复（带新指令 resumeQuery）视为一个新请求，轮次从头计；纯 HITL（无新指令）接着原轮次
-        AtomicLong roundCounter = new AtomicLong(
-                resumeQuery != null && !resumeQuery.isBlank() ? 0 : state.getCurrentRound());
-        AgentRuntimeContext execCtx = new AgentRuntimeContext(state.getQuery(), state.getParams());
-        execCtx.setAgentKey(agentKey);
-        execCtx.setEmitter(sink::tryEmitNext);
-        execCtx.setMessages(messages);
-        // 暂停时已落库 [query .. assistant(tool_calls)]，本次恢复只持久化新增的 tool 响应及后续消息
-        execCtx.setNewMsgStartIndex(state.getMessages().size());
-        execCtx.setOriginalMessagesSnapshot(new ArrayList<>(messages));
-        String effectiveQuery = sessionPersister.initSessionFromResume(execCtx, state, resumeQuery);
+            // 中断恢复（带新指令 resumeQuery）视为一个新请求，轮次从头计；纯 HITL（无新指令）接着原轮次
+            AtomicLong roundCounter = new AtomicLong(
+                    resumeQuery != null && !resumeQuery.isBlank() ? 0 : state.getCurrentRound());
+            AgentRuntimeContext execCtx = new AgentRuntimeContext(state.getQuery(), state.getParams());
+            execCtx.setAgentKey(agentKey);
+            execCtx.setEmitter(sink::tryEmitNext);
+            execCtx.setMessages(messages);
+            // 暂停时已落库 [query .. assistant(tool_calls)]，本次恢复只持久化新增的 tool 响应及后续消息
+            execCtx.setNewMsgStartIndex(state.getMessages().size());
+            execCtx.setOriginalMessagesSnapshot(new ArrayList<>(messages));
+            String effectiveQuery = sessionPersister.initSessionFromResume(execCtx, state, resumeQuery);
 
-        if (!hookManager.isEmpty()) {
-            hookManager.fireEvent(new BeforeCallEvent(execCtx));
+            if (!hookManager.isEmpty()) {
+                hookManager.fireEvent(new BeforeCallEvent(execCtx));
+            }
+
+            registerInterruptContext(messages, sink, state.getParams(), effectiveQuery, execCtx, roundCounter);
+
+            // disposable 的注册由 scheduleRound 内部每轮刷新负责，此处不再手动 setDisposable
+            startRound(pendingSubAgentCalls, childSnapshots, messages, sink, roundCounter,
+                    state.getParams(), execCtx, effectiveQuery);
+
+            // 正常完成时清理快照（Paused 不能删，会通过 UPSERT 覆盖）
+            var wasPaused = new AtomicBoolean(false);
+            return wrapStreamFlux(sink, conversationId, messages, execCtx)
+                    .doOnNext(event -> {
+                        if (event instanceof AgentStreamEvent.Paused) {
+                            wasPaused.set(true);
+                        }
+                    })
+                    .doOnComplete(() -> {
+                        if (!wasPaused.get()) {
+                            sessionPersister.deletePauseState(conversationId);
+                        }
+                    });
+        } catch (Throwable e) {
+            // 同 stream()：订阅未发生时并发槽在这里归还
+            releaseTaskSlot(conversationId);
+            throw e;
         }
+    }
 
-        registerInterruptContext(messages, sink, state.getParams(), effectiveQuery, execCtx, roundCounter);
-
-        // disposable 的注册由 scheduleRound 内部每轮刷新负责，此处不再手动 setDisposable
-        startRound(pendingSubAgentCalls, childSnapshots, messages, sink, roundCounter,
-                state.getParams(), execCtx, effectiveQuery);
-
-        // 正常完成时清理快照（Paused 不能删，会通过 UPSERT 覆盖）
-        var wasPaused = new AtomicBoolean(false);
-        return wrapStreamFlux(sink, conversationId, messages, execCtx)
-                .doOnNext(event -> {
-                    if (event instanceof AgentStreamEvent.Paused) {
-                        wasPaused.set(true);
-                    }
-                })
-                .doOnComplete(() -> {
-                    if (!wasPaused.get()) {
-                        sessionPersister.deletePauseState(conversationId);
-                    }
-                });
+    /** 归还本执行的并发槽（同步阶段失败时订阅侧 doFinally 不会执行，须在此显式清理）。 */
+    private void releaseTaskSlot(String conversationId) {
+        if (taskManager != null && conversationId != null) {
+            taskManager.removeTaskIfCurrent(conversationId, currentTask);
+        }
     }
 
     /**
@@ -723,7 +779,13 @@ public class AgentLoopExecutor {
                                                   String conversationId,
                                                   List<Message> messages,
                                                   AgentRuntimeContext execCtx) {
+        AtomicBoolean wasPaused = new AtomicBoolean(false);
         return sink.asFlux()
+                .doOnNext(event -> {
+                    if (event instanceof AgentStreamEvent.Paused) {
+                        wasPaused.set(true);
+                    }
+                })
                 .doOnError(err -> handleStreamError(conversationId, err))
                 .doFinally(signal -> {
                     log.debug("Stream terminated: conversationId={}, signal={}", conversationId, signal);
@@ -736,7 +798,29 @@ public class AgentLoopExecutor {
                         // 只清理自己的任务：中断后同会话新执行可能已注册，无条件 stopTask 会误删
                         taskManager.removeTaskIfCurrent(conversationId, currentTask);
                     }
+                    // 主轮结束补投递：后台任务在会话忙时完成的话，完成回调触发的唤醒
+                    // 会因会话正忙返回空流，会话一空闲（本任务已注销）这里就是投递的正确时机。
+                    // 暂停/中断/异常/取消不触发；唤醒轮自身结束走到这里时未投递结果已清空，自然短路
+                    if (signal == SignalType.ON_COMPLETE && !wasPaused.get()) {
+                        fireStreamEndWakeup(conversationId);
+                    }
                 });
+    }
+
+    /**
+     * 会话空闲后的补投递：有未投递的后台任务结果时触发宿主唤醒回调开唤醒轮。
+     * 唤醒流内部的并发判定（忙时空流 + CONCURRENT 兜底）保证与完成回调、其他触发点互不重复投递。
+     */
+    private void fireStreamEndWakeup(String conversationId) {
+        if (streamEndWakeup == null || backgroundRegistry == null
+                || conversationId == null || !backgroundRegistry.hasUndelivered(conversationId)) {
+            return;
+        }
+        try {
+            streamEndWakeup.accept(conversationId);
+        } catch (Exception e) {
+            log.warn("[AgentLoop] 会话空闲补投递触发失败: conversationId={}", conversationId, e);
+        }
     }
 
     private void handleStreamError(String conversationId, Throwable err) {

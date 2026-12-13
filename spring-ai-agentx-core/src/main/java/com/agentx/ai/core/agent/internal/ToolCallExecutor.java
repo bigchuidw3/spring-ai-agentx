@@ -1,5 +1,9 @@
 package com.agentx.ai.core.agent.internal;
 
+import com.agentx.ai.core.background.BackgroundPolicies;
+import com.agentx.ai.core.background.BackgroundTask;
+import com.agentx.ai.core.background.BackgroundTaskRegistry;
+import com.agentx.ai.core.background.WaitTasksTool;
 import com.agentx.ai.core.context.TokenEstimator;
 import com.agentx.ai.core.context.compress.OffloadStore;
 import com.agentx.ai.core.hook.HookManager;
@@ -33,6 +37,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -70,11 +78,24 @@ public class ToolCallExecutor {
     private final OffloadStore offloadStore;
     private final int toolResultEvictionTokens;
     private final TaskBoardStore taskBoardStore;
+    /** 后台任务登记表（null 表示未启用延迟工具后台化）。 */
+    private final BackgroundTaskRegistry backgroundRegistry;
+    /** 阶段阈值（毫秒）：工具执行超过该时长未返回即转后台，0 表示不启用。 */
+    private final long backgroundStageTimeoutMs;
 
     public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
                             String askUserToolName, HookManager hookManager,
                             OffloadStore offloadStore, int toolResultEvictionTokens,
                             TaskBoardStore taskBoardStore) {
+        this(toolMap, objectMapper, askUserToolName, hookManager, offloadStore,
+                toolResultEvictionTokens, taskBoardStore, null, 0);
+    }
+
+    public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
+                            String askUserToolName, HookManager hookManager,
+                            OffloadStore offloadStore, int toolResultEvictionTokens,
+                            TaskBoardStore taskBoardStore,
+                            BackgroundTaskRegistry backgroundRegistry, long backgroundStageTimeoutMs) {
         this.toolMap = toolMap;
         this.objectMapper = objectMapper;
         this.askUserToolName = askUserToolName;
@@ -82,6 +103,8 @@ public class ToolCallExecutor {
         this.offloadStore = offloadStore;
         this.toolResultEvictionTokens = toolResultEvictionTokens;
         this.taskBoardStore = taskBoardStore;
+        this.backgroundRegistry = backgroundRegistry;
+        this.backgroundStageTimeoutMs = backgroundStageTimeoutMs;
     }
 
     /**
@@ -150,7 +173,7 @@ public class ToolCallExecutor {
                 sink.tryEmitNext(new AgentStreamEvent.ToolStart(toolName, toolCall.id(), effectiveArgs));
             }
 
-            result = callback.call(effectiveArgs, toolContext);
+            result = executeWithStageTimeout(callback, effectiveArgs, toolContext, toolCall, params, sink, runtimeCtx);
         } catch (Exception e) {
             log.error("Tool '{}' execution failed: {}", toolName, e.getMessage(), e);
             String hint = buildErrorHint(toolName, e);
@@ -169,6 +192,127 @@ public class ToolCallExecutor {
         // 超长工具结果源头卸载：offload 全文，上下文只留首尾预览 + context_reload 提示（trace 已记录完整结果）
         String contextResult = evictIfNeeded(toolName, toolCall.id(), rawResult, params, runtimeCtx);
         return new ToolExecutionResult(contextResult);
+    }
+
+    /**
+     * 执行单次工具调用，启用后台任务时按阶段阈值控制主路径等待时长。
+     *
+     * <p>未启用（登记表为 null）、调用无会话归属（结果无处投递）或工具自管超时
+     * （wait_tasks，转后台会造成套娃）时，保持原有同步执行，行为完全不变。
+     * 工具的生效阈值 = 工具自身声明（{@link com.agentx.ai.core.background.BackgroundPolicy} 注解
+     * 或 {@link com.agentx.ai.core.background.BackgroundAwareTool} 接口）优先，未声明时跟随全局；
+     * 生效值 &lt;= 0（声明永不转后台，或全局未配置且工具未声明）时保持前台同步执行。
+     *
+     * <p>超过阈值仍未返回时不取消执行：把 Future 移交登记表的完成回调，本轮以占位结果闭合协议，
+     * 真实结果后续经开场检查 / wait_tasks / 唤醒轮投递。等待期间被中断或执行异常，
+     * 与同步路径语义一致——由外层统一转为错误占位。
+     */
+    private Object executeWithStageTimeout(ToolCallback callback, String effectiveArgs, ToolContext toolContext,
+                                           AssistantMessage.ToolCall toolCall, RunnableParams params,
+                                           Sinks.Many<AgentStreamEvent> sink, AgentRuntimeContext runtimeCtx) throws Exception {
+        String conversationId = params != null ? params.getConversationId() : null;
+        if (backgroundRegistry == null
+                || conversationId == null || WaitTasksTool.TOOL_NAME.equals(toolCall.name())) {
+            return callback.call(effectiveArgs, toolContext);
+        }
+        long stageTimeoutMs = BackgroundPolicies.resolveStageTimeout(callback, backgroundStageTimeoutMs);
+        if (stageTimeoutMs <= 0) {
+            // 工具声明永不转后台（-1），或全局未配置且工具未声明（0）：保持前台同步执行
+            return callback.call(effectiveArgs, toolContext);
+        }
+
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        // 与 executeToolCallsAsync 一致：后台执行统一走 boundedElastic。
+        // 捕获 Throwable 而非 Exception：Error 漏出去会让 future 永不完成，
+        // 任务永久停在 RUNNING（既驱逐不掉也不投递）。
+        Schedulers.boundedElastic().schedule(() -> {
+            try {
+                future.complete(callback.call(effectiveArgs, toolContext));
+            } catch (Throwable ex) {
+                future.completeExceptionally(ex);
+            }
+        });
+        // 归属信息在转后台那一刻随登记写入任务记录（userId 来自调用参数，sessionId 来自运行时上下文）
+        String userId = params != null ? params.getUserId() : null;
+        long sessionId = runtimeCtx != null ? runtimeCtx.getSessionId() : 0;
+        try {
+            return future.get(stageTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return backgroundize(future, toolCall, effectiveArgs, conversationId, userId, sessionId,
+                    sink, runtimeCtx, stageTimeoutMs);
+        } catch (InterruptedException e) {
+            // 主路径等待被打断：工具照常在后台跑完，结果照常落登记表，转后台投递而非丢弃
+            Thread.currentThread().interrupt();
+            return backgroundize(future, toolCall, effectiveArgs, conversationId, userId, sessionId,
+                    sink, runtimeCtx, stageTimeoutMs);
+        } catch (ExecutionException e) {
+            // 还原为工具自身的异常，走外层统一的错误占位逻辑
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * 超时转后台：登记任务、挂完成回调（结果落登记表，等待投递通道消费）、发射 ToolBackgrounded 事件，
+     * 返回占位结果闭合本条 tool_call 的协议。
+     * <p>完成回调同时补记一条 TOOL trace span：主路径 span 记录的是占位结果，
+     * 真实输出以此补进审计链路（与主 span 同 toolCallId，凭完整结果区分）。
+     */
+    private Object backgroundize(CompletableFuture<Object> future, AssistantMessage.ToolCall toolCall,
+                                 String effectiveArgs, String conversationId, String userId, long sessionId,
+                                 Sinks.Many<AgentStreamEvent> sink,
+                                 AgentRuntimeContext runtimeCtx, long stageTimeoutMs) {
+        BackgroundTask task = backgroundRegistry.register(conversationId, userId, sessionId,
+                toolCall.name(), toolCall.id());
+        log.info("[BackgroundTask] 工具执行超过阶段阈值，转入后台: tool={}, taskId={}, threshold={}ms, conversationId={}",
+                toolCall.name(), task.getTaskId(), stageTimeoutMs, conversationId);
+
+        int round = runtimeCtx != null ? runtimeCtx.getTotalRounds() : 0;
+        future.whenComplete((r, ex) -> {
+            if (ex != null) {
+                backgroundRegistry.complete(task, "工具执行异常：" + errorText(ex), false);
+                traceBackgroundSpan(runtimeCtx, round, toolCall, effectiveArgs,
+                        "工具执行异常：" + errorText(ex), false, task);
+                return;
+            }
+            String raw = r != null ? r.toString() : "{}";
+            if (raw.isBlank()) {
+                raw = "（工具无返回内容）";
+            }
+            backgroundRegistry.complete(task, raw, true);
+            traceBackgroundSpan(runtimeCtx, round, toolCall, effectiveArgs, raw, true, task);
+        });
+
+        if (sink != null) {
+            sink.tryEmitNext(new AgentStreamEvent.ToolBackgrounded(toolCall.name(), toolCall.id(), task.getTaskId()));
+        }
+        // 占位提示词按本 Agent 实际工具集生成：wait_tasks 未注入时不再建议模型调用，
+        // 避免模型引用不存在的工具
+        return backgroundRegistry.buildPlaceholder(task, stageTimeoutMs,
+                toolMap.containsKey(WaitTasksTool.TOOL_NAME));
+    }
+
+    /**
+     * 补记后台任务的 TOOL trace span（真实结果，duration 为登记到完成的实际耗时，
+     * 须在 {@code complete()} 写入 completedAt 之后计算）。trace 未启用时静默跳过。
+     */
+    private void traceBackgroundSpan(AgentRuntimeContext runtimeCtx, int round, AssistantMessage.ToolCall toolCall,
+                                     String arguments, String result, boolean success, BackgroundTask task) {
+        if (runtimeCtx == null || runtimeCtx.getTraceManager() == null) {
+            return;
+        }
+        long durationMs = Math.max(0, task.getCompletedAt() - task.getCreatedAt());
+        // 失败信息已并入 result 文案，此处不再单传 errorMessage
+        runtimeCtx.getTraceManager().traceTool(round, toolCall.name(), toolCall.id(), arguments, result,
+                success, durationMs, null);
+    }
+
+    /** 异常文案：message 为空时退化为异常类名，避免落库出现「工具执行异常：null」。 */
+    private static String errorText(Throwable ex) {
+        return ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
     }
 
     /**
@@ -586,6 +730,9 @@ public class ToolCallExecutor {
         }
         if (taskBoardStore != null) {
             context.put(TaskBoardTools.STORE_KEY, taskBoardStore);
+        }
+        if (backgroundRegistry != null) {
+            context.put(BackgroundTaskRegistry.REGISTRY_KEY, backgroundRegistry);
         }
         return new ToolContext(context);
     }

@@ -20,6 +20,13 @@ import com.agentx.ai.core.advisors.RequestLoggingAdvisor;
 import com.agentx.ai.core.agent.internal.AgentLoopExecutor;
 import com.agentx.ai.core.agent.internal.AgentTaskManager;
 import com.agentx.ai.core.agent.internal.SubAgentInterruptRegistry;
+import com.agentx.ai.core.background.BackgroundPolicies;
+import com.agentx.ai.core.background.BackgroundTaskRegistry;
+import com.agentx.ai.core.background.BackgroundTaskStore;
+import com.agentx.ai.core.background.ListBackgroundTasksTool;
+import com.agentx.ai.core.background.WaitTasksTool;
+import com.agentx.ai.core.exception.AgentErrorCode;
+import com.agentx.ai.core.exception.AgentException;
 import com.agentx.ai.core.interrupt.PauseStateStore;
 import com.agentx.ai.core.interrupt.InMemoryPauseStateStore;
 import com.agentx.ai.core.interrupt.PauseReason;
@@ -70,6 +77,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -86,6 +94,14 @@ import java.util.function.Supplier;
 public class ReactAgent {
 
     private static final Logger log = LoggerFactory.getLogger(ReactAgent.class);
+
+    /**
+     * 唤醒轮的输入消息：本轮没有用户输入，实际的后台任务结果由开场检查注入在前，
+     * 这条消息只负责告知模型本轮目的（结果在上方 <background_task_result> 消息里）。
+     */
+    private static final String WAKEUP_QUERY =
+            "[系统通知] 本轮没有新的用户消息，会话中有已完成的后台任务结果（见上方 <background_task_result> 消息）。"
+                    + "请基于这些结果向用户汇报进展，或继续推进相关任务。";
 
     private final String name;
     private final String description;
@@ -121,6 +137,12 @@ public class ReactAgent {
     private Tracer tracer;
     /** 会话级任务黑板（可选）：启用后委派结果自动落行；只读查询工具由调用方注册（子 Agent 执行结果共享区）。 */
     private TaskBoardStore taskBoardStore;
+    /** 后台任务登记表（null 表示未启用延迟工具后台化）。 */
+    private final BackgroundTaskRegistry backgroundRegistry;
+    /** 阶段阈值（毫秒）：工具执行超过该时长未返回即转后台。 */
+    private final long backgroundStageTimeoutMs;
+    /** 唤醒回调（可选）：后台任务结果待投递且会话空闲时触发，事件流交宿主消费。 */
+    private final BiConsumer<String, Flux<AgentStreamEvent>> backgroundWakeup;
 
     /**
      * Agent 暂停状态存储。默认内存实现，可通过 {@link Builder#stateStore(PauseStateStore)} 自定义。
@@ -191,6 +213,28 @@ public class ReactAgent {
         this.observationRegistry = builder.observationRegistry;
         this.tracer = builder.tracer;
         this.taskBoardStore = builder.taskBoardStore;
+        this.backgroundRegistry = builder.backgroundRegistry;
+        this.backgroundStageTimeoutMs = builder.backgroundStageTimeoutMs;
+        this.backgroundWakeup = builder.backgroundWakeup;
+
+        // 唤醒轮（选配）：后台任务完成且会话空闲时主动发起新一轮。
+        // 框架只负责开轮与产生事件流，事件流交由宿主回调消费（如转发 WebSocket）；
+        // 宿主不订阅时 Flux 不执行，结果仍留在登记表，由下一轮开场检查兜底投递。
+        if (builder.backgroundWakeup != null && backgroundRegistry != null) {
+            BiConsumer<String, Flux<AgentStreamEvent>> listener = builder.backgroundWakeup;
+            backgroundRegistry.onCompleted(task -> {
+                String conversationId = task.getConversationId();
+                if (taskManager.hasRunningTask(conversationId)) {
+                    // 会话正忙：什么都不做，结果留给下一轮开场检查
+                    return;
+                }
+                try {
+                    listener.accept(conversationId, wake(conversationId));
+                } catch (Exception e) {
+                    log.warn("[ReactAgent] 后台任务唤醒触发失败: conversationId={}", conversationId, e);
+                }
+            });
+        }
     }
 
     private static SandboxManager buildSandboxManager(Builder builder) {
@@ -277,7 +321,14 @@ public class ReactAgent {
                 .offloadStore(offloadStore)
                 .toolResultEvictionTokens(this.contextPolicy != null
                         ? this.contextPolicy.toolResultEvictionTokens() : 0)
-                .taskBoardStore(taskBoardStore);
+                .taskBoardStore(taskBoardStore)
+                .backgroundRegistry(backgroundRegistry)
+                .backgroundStageTimeoutMs(backgroundStageTimeoutMs)
+                // 会话空闲补投递：任务在会话忙时完成的话，完成回调触发的唤醒会因忙被挡成空流，
+                // 主轮正常结束（任务注销后）由执行器触发本钩子开唤醒轮
+                .streamEndWakeup(backgroundWakeup != null && backgroundRegistry != null
+                        ? conversationId -> backgroundWakeup.accept(conversationId, wake(conversationId))
+                        : null);
 
         // 上下文压缩（可选，按需引入 ContextCompactionHook）
         if (this.contextPolicy != null) {
@@ -432,6 +483,73 @@ public class ReactAgent {
             params = RunnableParams.empty();
         }
         return createExecutor().stream(query, params);
+    }
+
+    // ==================== 后台任务唤醒 API ====================
+
+    /**
+     * 唤醒轮：由框架（而非用户）发起一轮对话，投递该会话已完成未投递的后台任务结果。
+     *
+     * <p>典型触发方是 {@link Builder#backgroundWakeup(BiConsumer)} 注册的完成回调：
+     * 后台任务完成且会话空闲时框架自动调起。宿主也可显式调用（如页面重连时补投递）。
+     *
+     * <p>归属：唤醒轮身份直接取任务登记的 userId（原调用的 userId），
+     * 落库轮次与会话归属一致，宿主无需传参。
+     *
+     * <p>行为约定：
+     * <ul>
+     *   <li>没有待投递结果或会话正忙时返回 {@code Flux.empty()}，不产生任何 LLM 调用</li>
+     *   <li>返回的事件流与 {@link #streamForResult} 完全同构，复用同一套执行管道与落库链路</li>
+     *   <li>Flux 是惰性的：宿主不订阅则本轮不执行，结果留在登记表由下次对话兜底注入</li>
+     * </ul>
+     *
+     * @param conversationId 会话 ID
+     * @return 唤醒轮事件流（无待投递结果时为空流）
+     */
+    public Flux<AgentStreamEvent> wake(String conversationId) {
+        // defer 保证惰性：归属解析、忙闲判定、开轮全部推迟到订阅时（宿主丢弃 Flux 则本轮完全不发生）
+        return Flux.defer(() -> {
+            String userId = backgroundRegistry != null
+                    ? backgroundRegistry.findOwnerUserId(conversationId) : null;
+            RunnableParams params = userId == null || userId.isBlank()
+                    ? null : RunnableParams.builder().userId(userId).build();
+            return wake(conversationId, params);
+        });
+    }
+
+    /**
+     * 唤醒轮（带参数）：宿主可透传 userId 等调用参数，保持与原会话一致的会话/记忆归属。
+     *
+     * @param conversationId 会话 ID（优先于 params 中的 conversationId）
+     * @param params         调用参数（可为 null）
+     * @return 唤醒轮事件流（无待投递结果时为空流）
+     */
+    public Flux<AgentStreamEvent> wake(String conversationId, RunnableParams params) {
+        // defer 必须包住全部判定与执行：stream() 是立即执行的（登记任务、开场检查投递、
+        // 启动 LLM 轮都发生在返回 Flux 之前），不 defer 则宿主丢弃 Flux 也会真实开轮，
+        // 且会话并发槽只能由订阅侧的 doFinally 释放——丢弃即泄漏
+        return Flux.defer(() -> doWake(conversationId, params));
+    }
+
+    private Flux<AgentStreamEvent> doWake(String conversationId, RunnableParams params) {
+        if (backgroundRegistry == null || conversationId == null
+                || !backgroundRegistry.hasUndelivered(conversationId)) {
+            return Flux.empty();
+        }
+        if (taskManager.hasRunningTask(conversationId)) {
+            // 会话正忙：结果留给下一轮开场检查，不抢并发
+            return Flux.empty();
+        }
+        RunnableParams effective = RunnableParams.builder()
+                .conversationId(conversationId)
+                .userId(params != null ? params.getUserId() : null)
+                .addParams(params != null ? params.getCustomParams() : Map.of())
+                .addToolParams(params != null ? params.getToolParams() : Map.of())
+                .build();
+        return createExecutor().stream(WAKEUP_QUERY, effective)
+                // 并发兜底：多个任务几乎同时完成时可能撞上对方唤醒轮，登记失败按空流处理（对齐"忙时返回空流"约定）
+                .onErrorResume(e -> e instanceof AgentException ae && ae.getCode() == AgentErrorCode.CONCURRENT_EXECUTION
+                        ? Flux.empty() : Flux.error(e));
     }
 
     // ==================== 恢复 API ====================
@@ -721,6 +839,11 @@ public class ReactAgent {
         private Tracer tracer;
         private TaskBoardStore taskBoardStore;
         private PauseStateStore stateStore;
+        private long backgroundStageTimeoutMs = 0;
+        private boolean backgroundWaitTool = true;
+        private BiConsumer<String, Flux<AgentStreamEvent>> backgroundWakeup;
+        private BackgroundTaskRegistry backgroundRegistry;
+        private BackgroundTaskStore backgroundStore;
         private final List<Supplier<ReactAgent>> subAgentProviders = new ArrayList<>();
 
         public Builder name(String name) {
@@ -1139,6 +1262,92 @@ public class ReactAgent {
             return this;
         }
 
+        /**
+         * 全局阶段阈值（可选）：工具执行超过 {@code stageTimeoutMs} 毫秒仍未返回时，
+         * 主路径以占位结果闭合协议并继续推进，工具移交后台线程继续执行，结果不丢失。
+         * 作用于未在工具上单独声明的工具；可省略——省略时仅工具自身声明了策略
+         * （{@link com.agentx.ai.core.background.BackgroundPolicy} 注解或
+         * {@link com.agentx.ai.core.background.BackgroundAwareTool} 接口）的工具启用后台化。
+         * <p>
+         * 启用后（全局阈值 &gt; 0 或任一工具声明了策略）框架自动注册 {@code wait_tasks}
+         * （模型可主动阻塞等待）与 {@code list_background_tasks}（只读溯源回查）
+         * 内置工具，并在每轮对话开始时自动注入
+         * 已完成未投递的任务结果（开场检查兜底）。
+         * <p>
+         * 不调用此方法且无工具声明策略时行为完全不变：工具同步执行直至完成。
+         *
+         * @param stageTimeoutMs 阶段阈值毫秒数（如 30_000），&gt; 0 启用全局默认值
+         * @return Builder
+         */
+        public Builder backgroundTasks(long stageTimeoutMs) {
+            this.backgroundStageTimeoutMs = Math.max(0, stageTimeoutMs);
+            return this;
+        }
+
+        /**
+         * 是否注入 {@code wait_tasks} 内置工具（默认注入）：模型可主动阻塞等待后台任务结果。
+         * 关闭后框架只注册 {@code list_background_tasks}（只读溯源回查），任务结果仅通过
+         * 开场检查 / 唤醒轮投递——适合模型等待会拖慢响应、结果本就无需即时消费的场景。
+         * <p>
+         * 关闭时转后台的占位提示词不再建议模型调用 wait_tasks，不会出现引用不存在工具的情况。
+         *
+         * @param enabled false 关闭 wait_tasks 注入
+         * @return Builder
+         */
+        public Builder backgroundWaitTool(boolean enabled) {
+            this.backgroundWaitTool = enabled;
+            return this;
+        }
+
+        /**
+         * 注入外部登记表（可选）：多 Agent 实例共用一个登记表，适用于每请求重建 Agent
+         * 的宿主——不注入时登记表随 Agent 实例创建，任务无法跨实例补投递。
+         * 与共享 taskManager / stateStore 同一模式。注入后后台化即启用（等价于配置了阈值）。
+         *
+         * @param registry 登记表（宿主持有并共享）
+         * @return Builder
+         */
+        public Builder backgroundRegistry(BackgroundTaskRegistry registry) {
+            this.backgroundRegistry = registry;
+            return this;
+        }
+
+        /**
+         * 配置后台任务存储（可选）：未注入共享登记表时，框架用它创建登记表，
+         * 登记结果写入穿透持久化、构造时恢复已完成未投递的任务（服务重启后结果不丢）。
+         * 框架内置 {@link com.agentx.ai.core.background.InMemoryBackgroundTaskStore}
+         * （进程内）与 {@link com.agentx.ai.core.background.JdbcBackgroundTaskStore}
+         * （数据库表）两种实现，不配置即纯内存。
+         * <p>注入了 {@link #backgroundRegistry(BackgroundTaskRegistry)} 时本配置不生效
+         * （登记表由宿主自建，存储在建表时指定）。
+         *
+         * @param store 后台任务存储
+         * @return Builder
+         */
+        public Builder backgroundStore(BackgroundTaskStore store) {
+            this.backgroundStore = store;
+            return this;
+        }
+
+        /**
+         * 注册后台任务唤醒回调（选配）：任务完成且会话空闲时，框架自动发起唤醒轮
+         * （等价于框架替用户发了一条"后台任务完成"的消息），并把事件流交给宿主消费。
+         * <p>
+         * 分工边界：框架负责"发现任务完成、开轮、产生事件流"；事件流如何送达前端
+         * （如转发到宿主的 WebSocket）是宿主的架构决定。宿主不订阅返回的 Flux 时
+         * 唤醒轮不执行，结果仍由开场检查兜底投递，行为安全退化。
+         * <p>
+         * 需后台任务能力处于启用状态（配置了 {@link #backgroundTasks(long)}，
+         * 或任一工具声明了后台化策略）才有意义。
+         *
+         * @param listener 回调：参数为会话 ID 与唤醒轮事件流
+         * @return Builder
+         */
+        public Builder backgroundWakeup(BiConsumer<String, Flux<AgentStreamEvent>> listener) {
+            this.backgroundWakeup = listener;
+            return this;
+        }
+
         public ReactAgent build() {
             Objects.requireNonNull(chatModel, "chatModel must not be null");
 
@@ -1238,6 +1447,23 @@ public class ReactAgent {
                 if (tool instanceof SubAgentTool.SubAgentToolCallback callback) {
                     callback.configureParentTracer(this.tracer);
                 }
+            }
+
+            // 延迟工具后台化（可选）：注入共享登记表、全局阈值 >0，或任一工具主动声明了策略
+            // （注解/接口）时启用，创建登记表并自动注册 list_background_tasks 内置工具
+            // （wait_tasks 按开关注入，默认注册，可用 backgroundWaitTool(false) 关闭）
+            boolean backgroundEnabled = backgroundRegistry != null
+                    || backgroundStageTimeoutMs > 0
+                    || tools.stream().anyMatch(BackgroundPolicies::hasPositivePolicy);
+            if (backgroundEnabled) {
+                if (this.backgroundRegistry == null) {
+                    // 未注入共享登记表时按配置的存储创建（store 为 null 即纯内存）
+                    this.backgroundRegistry = new BackgroundTaskRegistry(backgroundStore);
+                }
+                if (backgroundWaitTool) {
+                    tools.add(ToolCallbacks.from(new WaitTasksTool())[0]);
+                }
+                tools.addAll(List.of(ToolCallbacks.from(new ListBackgroundTasksTool())));
             }
 
             return new ReactAgent(this, sessionMessageStore, conversationStore,

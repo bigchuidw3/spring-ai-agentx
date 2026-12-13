@@ -149,6 +149,14 @@ public class TraceStore {
         }
     }
 
+
+    /** 操作前自动建表（幂等）：与框架其他 DataSource 驱动组件一致，宿主无需显式初始化。 */
+    private void ensureInitialized() {
+        if (!initialized) {
+            initialize();
+        }
+    }
+
     /**
      * 同步写入一条 LLM Span。失败仅打日志，不抛异常。
      *
@@ -160,6 +168,7 @@ public class TraceStore {
                      int promptTokens, int completionTokens,
                      long durationMs, boolean success, String errorMessage, LocalDateTime eventTime,
                      Long compactId) {
+        ensureInitialized();
         try {
             // success 传 int 而非 boolean：SMALLINT 列在 PG/GaussDB 上 setBoolean 会抛类型错误
             jdbcTemplate.update(INSERT_LLM_SQL,
@@ -184,6 +193,7 @@ public class TraceStore {
                          String toolName, String toolCallId,
                          String arguments, String result,
                          boolean success, long durationMs, String errorMessage, LocalDateTime eventTime) {
+        ensureInitialized();
         try {
             jdbcTemplate.update(INSERT_TOOL_SQL,
                     IdWorker.getId(), sessionId, conversationId, userId, agentKey, parentToolCallId, round,
@@ -207,6 +217,7 @@ public class TraceStore {
                                String parentToolCallId, int round,
                                String strategy, String summaryJson,
                                long durationMs, LocalDateTime eventTime) {
+        ensureInitialized();
         long id = IdWorker.getId();
         try {
             jdbcTemplate.update(INSERT_COMPACT_SQL,
@@ -224,6 +235,7 @@ public class TraceStore {
      * 统计本次调用的工具执行总次数（按 session_id 限定，跨 HITL 暂停/恢复累计准确）。
      */
     public long countTools(long sessionId) {
+        ensureInitialized();
         try {
             Long count = jdbcTemplate.queryForObject(COUNT_TOOLS_SQL, Long.class, sessionId);
             return count != null ? count : 0;
@@ -237,6 +249,7 @@ public class TraceStore {
      * 统计本次调用失败的工具执行次数。
      */
     public long countToolFailures(long sessionId) {
+        ensureInitialized();
         try {
             Long count = jdbcTemplate.queryForObject(COUNT_TOOL_FAILURES_SQL, Long.class, sessionId);
             return count != null ? count : 0;

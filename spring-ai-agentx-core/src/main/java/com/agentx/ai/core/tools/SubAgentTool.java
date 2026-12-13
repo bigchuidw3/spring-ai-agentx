@@ -2,6 +2,7 @@ package com.agentx.ai.core.tools;
 
 import com.agentx.ai.core.agent.ReactAgent;
 import com.agentx.ai.core.agent.internal.SubAgentInterruptRegistry;
+import com.agentx.ai.core.background.BackgroundPolicy;
 import com.agentx.ai.core.model.AgentResult;
 import com.agentx.ai.core.model.AgentStreamEvent;
 import com.agentx.ai.core.model.PauseState;
@@ -325,11 +326,12 @@ public class SubAgentTool {
                     new AgentStreamEvent.ToolStart(e.toolName(), e.toolCallId(), e.arguments(), source);
             case AgentStreamEvent.ToolEnd e ->
                     new AgentStreamEvent.ToolEnd(e.toolName(), e.toolCallId(), e.result(), source);
+            case AgentStreamEvent.ToolBackgrounded e ->
+                    new AgentStreamEvent.ToolBackgrounded(e.toolName(), e.toolCallId(), e.taskId(), source);
             case AgentStreamEvent.Paused e -> new AgentStreamEvent.Paused(e.state(), source);
             case AgentStreamEvent.Error e -> new AgentStreamEvent.Error(e.code(), e.message(), e.detail(), source);
             case AgentStreamEvent.Complete e -> new AgentStreamEvent.Complete(
                     e.totalPromptTokens(), e.totalCompletionTokens(), source);
-            default -> event;
         };
     }
 
@@ -443,7 +445,10 @@ public class SubAgentTool {
 
     /**
      * 包装的 ToolCallback，在 call 前设置上下文，call 后清理。
+     * <p>委派子 Agent 属长任务且事件流绑定当前调用的 Sink，转后台会导致委派语义变形
+     * （子 Agent 事件在主流结束后静默丢失），故默认永不转后台。
      */
+    @BackgroundPolicy(-1)
     public static class SubAgentToolCallback implements ToolCallback {
         private final ToolCallback delegate;
         private volatile Tracer parentTracer;

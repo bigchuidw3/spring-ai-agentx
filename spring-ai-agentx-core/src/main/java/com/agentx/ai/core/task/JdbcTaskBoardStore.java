@@ -95,6 +95,13 @@ public class JdbcTaskBoardStore implements TaskBoardStore {
 
     private final JdbcTemplate jdbcTemplate;
 
+    /** 操作前自动建表（幂等）：与框架其他 DataSource 驱动组件一致，宿主无需显式初始化。 */
+    private void ensureInitialized() {
+        if (!initialized) {
+            initialize();
+        }
+    }
+
     /** 会话维度 striped lock：只串行化「分配 taskKey + 插入」的临界区。 */
     private final Object[] conversationLocks = new Object[LOCK_STRIPES];
 
@@ -140,6 +147,7 @@ public class JdbcTaskBoardStore implements TaskBoardStore {
     @Override
     public TaskBoardRecord recordDelegationResult(String conversationId, String agentName,
                                                   String content, String result, TaskBoardRecord.Status status) {
+        ensureInitialized();
         String partition = partitionOf(conversationId);
         try {
             synchronized (lockFor(partition)) {
@@ -159,11 +167,13 @@ public class JdbcTaskBoardStore implements TaskBoardStore {
 
     @Override
     public List<TaskBoardRecord> findByConversation(String conversationId) {
+        ensureInitialized();
         return jdbcTemplate.query(SELECT_BY_CONVERSATION_SQL, ROW_MAPPER, partitionOf(conversationId));
     }
 
     @Override
     public TaskBoardRecord findByTaskKey(String conversationId, String taskKey) {
+        ensureInitialized();
         List<TaskBoardRecord> records = jdbcTemplate.query(SELECT_BY_KEY_SQL, ROW_MAPPER,
                 partitionOf(conversationId), taskKey);
         return records.isEmpty() ? null : records.get(0);

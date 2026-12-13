@@ -1,5 +1,7 @@
 package com.agentx.ai.core.agent.internal;
 
+import com.agentx.ai.core.background.BackgroundTask;
+import com.agentx.ai.core.background.BackgroundTaskRegistry;
 import com.agentx.ai.core.memory.store.SessionMessageStore;
 import com.agentx.ai.core.memory.util.MemoryInjector;
 import com.agentx.ai.core.model.RunnableParams;
@@ -35,11 +37,22 @@ public class LoopMessageBuilder {
     private final boolean todoWriteEnabled;
     private final boolean enableSession;
     private final String agentKey;
+    /** 后台任务登记表（null 表示未启用延迟工具后台化）：每轮开场检查投递已完成任务结果。 */
+    private final BackgroundTaskRegistry backgroundRegistry;
 
     public LoopMessageBuilder(String instructions, SessionMessageStore sessionMessageStore,
                               MemoryInjector memoryInjector, ThinkingMode thinkingMode,
                               DeferredToolRegistry deferredToolRegistry,
                               boolean todoWriteEnabled, boolean enableSession, String agentKey) {
+        this(instructions, sessionMessageStore, memoryInjector, thinkingMode,
+                deferredToolRegistry, todoWriteEnabled, enableSession, agentKey, null);
+    }
+
+    public LoopMessageBuilder(String instructions, SessionMessageStore sessionMessageStore,
+                              MemoryInjector memoryInjector, ThinkingMode thinkingMode,
+                              DeferredToolRegistry deferredToolRegistry,
+                              boolean todoWriteEnabled, boolean enableSession, String agentKey,
+                              BackgroundTaskRegistry backgroundRegistry) {
         this.instructions = instructions;
         this.sessionMessageStore = sessionMessageStore;
         this.memoryInjector = memoryInjector;
@@ -48,6 +61,7 @@ public class LoopMessageBuilder {
         this.todoWriteEnabled = todoWriteEnabled;
         this.enableSession = enableSession;
         this.agentKey = agentKey != null ? agentKey : "master";
+        this.backgroundRegistry = backgroundRegistry;
     }
 
     /**
@@ -92,8 +106,21 @@ public class LoopMessageBuilder {
             }
         }
 
-        // 4. 边界标记：此前的消息为历史/背景，此后为本轮新增
+        // 3. 边界标记：此前的消息为历史/背景，此后为本轮新增（含开场检查注入的后台任务结果）
         int newMsgStartIndex = messages.size();
+
+        // 4. 开场检查（仅 master 轮）：该会话若有已完成未投递的后台任务，结果以 user 消息身份注入本轮对话
+        // （随终态落库，成为后续轮次的历史；投递一次即标记，不会重复注入）。
+        // 投递归会话属主：子 Agent 与父会话共享 conversationId 但对话上下文彼此独立，
+        // 不参与开场投递，避免抢走主会话的未投递结果（子 Agent 要结果用 wait_tasks 取走）
+        if (backgroundRegistry != null && conversationId != null && "master".equals(agentKey)) {
+            List<BackgroundTask> undelivered = backgroundRegistry.drainCompleted(conversationId);
+            if (!undelivered.isEmpty()) {
+                log.info("[BackgroundTask] 开场检查注入已完成任务结果: conversationId={}, count={}",
+                        conversationId, undelivered.size());
+                messages.add(new UserMessage(backgroundRegistry.formatResults(undelivered)));
+            }
+        }
 
         // 5. 当前用户问题
         String userContent = query;

@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
  *   <li>{@link Text} - LLM 正常文本输出</li>
  *   <li>{@link ToolStart} - 工具即将执行</li>
  *   <li>{@link ToolEnd} - 工具执行完成</li>
+ *   <li>{@link ToolBackgrounded} - 工具超过阶段阈值转入后台继续运行</li>
  *   <li>{@link Paused} - 执行暂停，等待外部输入（含 HITL 与 USER_INTERRUPT 两种原因）</li>
  *   <li>{@link Error} - LLM 调用异常（重试时发出）</li>
  *   <li>{@link Complete} - Agent 执行完成</li>
@@ -35,6 +36,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
     @JsonSubTypes.Type(value = AgentStreamEvent.Text.class, name = "Text"),
     @JsonSubTypes.Type(value = AgentStreamEvent.ToolStart.class, name = "ToolStart"),
     @JsonSubTypes.Type(value = AgentStreamEvent.ToolEnd.class, name = "ToolEnd"),
+    @JsonSubTypes.Type(value = AgentStreamEvent.ToolBackgrounded.class, name = "ToolBackgrounded"),
     @JsonSubTypes.Type(value = AgentStreamEvent.Paused.class, name = "Paused"),
     @JsonSubTypes.Type(value = AgentStreamEvent.Error.class, name = "Error"),
     @JsonSubTypes.Type(value = AgentStreamEvent.Complete.class, name = "Complete")
@@ -44,6 +46,7 @@ public sealed interface AgentStreamEvent permits
         AgentStreamEvent.Text,
         AgentStreamEvent.ToolStart,
         AgentStreamEvent.ToolEnd,
+        AgentStreamEvent.ToolBackgrounded,
         AgentStreamEvent.Paused,
         AgentStreamEvent.Error,
         AgentStreamEvent.Complete {
@@ -90,6 +93,20 @@ public sealed interface AgentStreamEvent permits
      */
     record ToolEnd(String toolName, String toolCallId, String result, SubAgentSource source) implements AgentStreamEvent {
         public ToolEnd(String toolName, String toolCallId, String result) { this(toolName, toolCallId, result, null); }
+    }
+
+    /**
+     * 工具转入后台继续运行（超过阶段阈值，进程未被中断）。
+     * 紧随其后的 ToolEnd 携带的是占位结果；真实结果完成后经登记表投递（开场检查注入 / wait_tasks / 唤醒轮）。
+     * 前端可据此展示「已转后台」状态；忽略此事件不影响正常渲染。
+     *
+     * @param toolName   工具名称
+     * @param toolCallId 工具调用 ID
+     * @param taskId     后台任务号（占位结果与投递消息中一致）
+     * @param source     事件来源（null 表示主 Agent）
+     */
+    record ToolBackgrounded(String toolName, String toolCallId, String taskId, SubAgentSource source) implements AgentStreamEvent {
+        public ToolBackgrounded(String toolName, String toolCallId, String taskId) { this(toolName, toolCallId, taskId, null); }
     }
 
     /**

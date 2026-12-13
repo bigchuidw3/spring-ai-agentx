@@ -463,6 +463,8 @@ public final class TestConfig {
                     + (te.result() != null && te.result().length() > 80
                     ? te.result().substring(0, 80) + "..."
                     : te.result()));
+            case AgentStreamEvent.ToolBackgrounded tb ->
+                    System.out.println("[ToolBackgrounded] " + tb.toolName() + " taskId=" + tb.taskId());
             case AgentStreamEvent.Error e ->
                     System.out.println("\n[Error:" + e.code().code() + "] " + e.message() + "\n  " + e.detail());
             case AgentStreamEvent.Complete c -> System.out.println("\n[Complete]：promptTokens："+c.totalPromptTokens()+ "，completionTokens："+c.totalCompletionTokens());
