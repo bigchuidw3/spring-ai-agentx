@@ -2,11 +2,11 @@
 
 基于原生 Spring AI 的智能体（Agent）开发框架，提供 ReAct 执行引擎、当前会话记忆、长期记忆、上下文压缩、工具调度、Human-in-the-Loop 等核心能力，帮助开发者快速构建可落地的 Java Agent。
 
-> 当前发布版本：1.0.2-M1
+> 当前发布版本：1.0.2-M2
 >
-> 历史版本：1.0.1-M2 / 1.0.1-M1 / 1.0.0-M2 / 1.0.0-M1
+> 历史版本：1.0.2-M1 / 1.0.1-M2 / 1.0.1-M1 / 1.0.0-M2 / 1.0.0-M1
 >
-> JDK 21+ | Spring Boot 3.5.x | Spring AI 1.1.0
+> JDK 21+ | Spring Boot 3.5.x | Spring AI 1.1.8
 
 ## Spring AI AgentX 是什么
 
@@ -171,7 +171,7 @@ mvn clean install -DskipTests
 <dependency>
     <groupId>com.agentx.ai</groupId>
     <artifactId>spring-ai-agentx-core</artifactId>
-    <version>1.0.2-M1</version>
+    <version>1.0.2-M2</version>
 </dependency>
 ```
 

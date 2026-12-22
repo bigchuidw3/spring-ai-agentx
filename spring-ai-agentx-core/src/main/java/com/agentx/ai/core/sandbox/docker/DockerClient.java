@@ -107,6 +107,16 @@ public class DockerClient {
         return r.exitCode() == 0 && r.stdout().trim().equals("true");
     }
 
+    /**
+     * 检查容器是否存在（运行中或已停止）。
+     */
+    public boolean containerExists(String name) {
+        ProcessRunner.ProcessResult r = ProcessRunner.run(
+                List.of("docker", "inspect", "--format={{.State.Status}}", name),
+                defaultTimeoutMs);
+        return r.exitCode() == 0;
+    }
+
     // ==================== 命令执行 ====================
 
     /**

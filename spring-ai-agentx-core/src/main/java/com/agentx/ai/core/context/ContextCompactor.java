@@ -18,6 +18,7 @@ import org.springframework.ai.chat.model.ChatModel;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiConsumer;
 
 /**
  * 上下文压缩器（v1.2 重构责任链语义）。
@@ -75,13 +76,24 @@ public class ContextCompactor {
     public void compact(List<Message> messages, String query,
                         String conversationId, long sessionId, String userId,
                         int round, TraceManager traceManager) {
+        compact(messages, query, conversationId, sessionId, userId, round, traceManager, null);
+    }
+
+    /**
+     * 主入口（含摘要用量回调）：本次压缩触发的摘要 LLM 调用（L5）是真实消耗，
+     * 通过 {@code summaryUsageSink} 交回调用方累计，保证用量总账包含压缩成本。
+     */
+    public void compact(List<Message> messages, String query,
+                        String conversationId, long sessionId, String userId,
+                        int round, TraceManager traceManager,
+                        BiConsumer<Long, Long> summaryUsageSink) {
         if (messages == null || strategies.isEmpty()) {
             return;
         }
         if (!outerGatePassed(messages)) {
             return;
         }
-        doCompact(messages, query, conversationId, sessionId, userId, round, traceManager);
+        doCompact(messages, query, conversationId, sessionId, userId, round, traceManager, summaryUsageSink);
     }
 
     /**
@@ -90,16 +102,18 @@ public class ContextCompactor {
      */
     public void compactForced(List<Message> messages, String query,
                               String conversationId, long sessionId, String userId,
-                              int round, TraceManager traceManager) {
+                              int round, TraceManager traceManager,
+                              BiConsumer<Long, Long> summaryUsageSink) {
         if (messages == null || strategies.isEmpty()) {
             return;
         }
-        doCompact(messages, query, conversationId, sessionId, userId, round, traceManager);
+        doCompact(messages, query, conversationId, sessionId, userId, round, traceManager, summaryUsageSink);
     }
 
     private void doCompact(List<Message> messages, String query,
                            String conversationId, long sessionId, String userId,
-                           int round, TraceManager traceManager) {
+                           int round, TraceManager traceManager,
+                           BiConsumer<Long, Long> summaryUsageSink) {
         assertSolvable(messages);
         int beforeTokens = estimatePressure(messages);
         int beforeMessages = messages.size();
@@ -109,34 +123,41 @@ public class ContextCompactor {
                 policy, chatModel, offloadStore, pressure);
 
         long startTime = System.currentTimeMillis();
-        for (CompressionStrategy strategy : strategies) {
-            try {
-                if (!strategy.tryCompress(ctx)) {
-                    continue;
+        try {
+            for (CompressionStrategy strategy : strategies) {
+                try {
+                    if (!strategy.tryCompress(ctx)) {
+                        continue;
+                    }
+                    int afterTokens = estimatePressure(messages);
+                    int afterMessages = messages.size();
+                    long durationMs = System.currentTimeMillis() - startTime;
+                    log.info("[ContextCompactor] {} triggered compression: messages={} -> {}, tokens={} -> {}",
+                            strategy.name(), beforeMessages, afterMessages, beforeTokens, afterTokens);
+                    persistWorkingMessages(conversationId, sessionId, userId, messages);
+                    tracer.record(traceManager, round, strategy.name(),
+                            beforeTokens, afterTokens, beforeMessages, afterMessages,
+                            ctx.getSummaryPromptTokens(), ctx.getSummaryCompletionTokens(), summarizer,
+                            durationMs);
+                    if (afterTokens < policy.tokenThreshold()) {
+                        break;
+                    }
+                    log.info("[ContextCompactor] tokens={} still over threshold {} after {}, continuing chain",
+                            afterTokens, policy.tokenThreshold(), strategy.name());
+                    beforeTokens = afterTokens;
+                    beforeMessages = afterMessages;
+                } catch (ContextOverflowException e) {
+                    // 物理无解信号必须向上透出终止本轮，不能当作单层压缩失败被吞掉
+                    throw e;
+                } catch (Exception e) {
+                    log.warn("[ContextCompactor] {} failed, continuing chain: {}",
+                            strategy.name(), e.getMessage());
                 }
-                int afterTokens = estimatePressure(messages);
-                int afterMessages = messages.size();
-                long durationMs = System.currentTimeMillis() - startTime;
-                log.info("[ContextCompactor] {} triggered compression: messages={} -> {}, tokens={} -> {}",
-                        strategy.name(), beforeMessages, afterMessages, beforeTokens, afterTokens);
-                persistWorkingMessages(conversationId, sessionId, userId, messages);
-                tracer.record(traceManager, round, strategy.name(),
-                        beforeTokens, afterTokens, beforeMessages, afterMessages,
-                        ctx.getSummaryPromptTokens(), ctx.getSummaryCompletionTokens(), summarizer,
-                        durationMs);
-                if (afterTokens < policy.tokenThreshold()) {
-                    return;
-                }
-                log.info("[ContextCompactor] tokens={} still over threshold {} after {}, continuing chain",
-                        afterTokens, policy.tokenThreshold(), strategy.name());
-                beforeTokens = afterTokens;
-                beforeMessages = afterMessages;
-            } catch (ContextOverflowException e) {
-                // 物理无解信号必须向上透出终止本轮，不能当作单层压缩失败被吞掉
-                throw e;
-            } catch (Exception e) {
-                log.warn("[ContextCompactor] {} failed, continuing chain: {}",
-                        strategy.name(), e.getMessage());
+            }
+        } finally {
+            // 摘要调用的真实消耗已发生，即使后续策略抛出物理无解异常也必须回账
+            if (summaryUsageSink != null && (ctx.getSummaryPromptTokens() > 0 || ctx.getSummaryCompletionTokens() > 0)) {
+                summaryUsageSink.accept(ctx.getSummaryPromptTokens(), ctx.getSummaryCompletionTokens());
             }
         }
 

@@ -310,6 +310,7 @@ public class ReactAgent {
                 .longTermMemoryManager(longTermMemoryManager)
                 .enableSession(enableSession)
                 .agentKey(agentKey)
+                .agentName(name)
                 .parentSessionId(parentSessionId)
                 .parentToolCallId(parentToolCallId)
                 .enableTrace(enableTrace)

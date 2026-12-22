@@ -82,6 +82,10 @@ public class DockerBackend implements SandboxBackend {
     public Sandbox createSandbox(WorkspaceSpec workspaceSpec, String containerName) throws Exception {
         DockerClient client = new DockerClient(executionTimeoutMs);
 
+        Sandbox reused = reuseOrCleanStale(client, containerName);
+        if (reused != null) {
+            return reused;
+        }
         client.createContainer(containerName, image, workspaceRoot,
                 networkDisabled, memoryMb, cpuCount, mounts);
         client.startContainer(containerName);
@@ -128,6 +132,10 @@ public class DockerBackend implements SandboxBackend {
                            InputStream tarStream) throws Exception {
         DockerClient client = new DockerClient(executionTimeoutMs);
 
+        Sandbox reused = reuseOrCleanStale(client, containerName);
+        if (reused != null) {
+            return reused;
+        }
         client.createContainer(containerName, image, workspaceRoot,
                 networkDisabled, memoryMb, cpuCount, mounts);
         client.startContainer(containerName);
@@ -161,6 +169,26 @@ public class DockerBackend implements SandboxBackend {
     }
 
     // ==================== 内部方法 ====================
+
+    /**
+     * 处理同名容器（一个 scope key 对应一个容器）：运行中直接复用（并发兜底）；
+     * 已停止（宿主机重启 / docker 重启留下的残留）先清理再重建，
+     * 避免 docker create 报 "container name is already in use"。
+     *
+     * @return 复用到的沙箱；null 表示无同名容器或已清理，可继续创建
+     */
+    private Sandbox reuseOrCleanStale(DockerClient client, String containerName) {
+        if (!client.containerExists(containerName)) {
+            return null;
+        }
+        if (client.isContainerRunning(containerName)) {
+            log.info("[DockerBackend] 同名容器已在运行，复用: {}", containerName);
+            return buildSandbox(client, containerName);
+        }
+        log.warn("[DockerBackend] 发现同名已停止容器，清理后重建: {}", containerName);
+        client.removeContainer(containerName);
+        return null;
+    }
 
     /**
      * 物化 workspace 规格（DirCopy / FileCopy / InlineText）。

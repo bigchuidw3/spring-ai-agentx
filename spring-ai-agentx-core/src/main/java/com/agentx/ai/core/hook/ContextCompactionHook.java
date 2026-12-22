@@ -33,7 +33,8 @@ public final class ContextCompactionHook implements AgentHook {
                     ctx.getSessionId(),
                     ctx.getUserId(),
                     ctx.getTotalRounds(),
-                    ctx.getTraceManager());
+                    ctx.getTraceManager(),
+                    ctx::accumulateTokens);
         }
         return event;
     }

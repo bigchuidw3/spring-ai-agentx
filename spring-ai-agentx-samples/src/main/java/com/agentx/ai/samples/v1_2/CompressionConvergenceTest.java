@@ -316,7 +316,7 @@ public class CompressionConvergenceTest {
         }
         int before = TokenEstimator.estimateTokens(messages);
         ContextCompactor compactor = compactor(policy, stubModel(false), new InMemoryOffloadStore());
-        compactor.compactForced(messages, "测试查询", CONV_ID, 1L, "user", 1, null);
+        compactor.compactForced(messages, "测试查询", CONV_ID, 1L, "user", 1, null, null);
 
         int after = TokenEstimator.estimateTokens(messages);
         if (after >= before) {

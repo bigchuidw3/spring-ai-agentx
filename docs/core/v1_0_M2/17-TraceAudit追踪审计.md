@@ -113,14 +113,17 @@ agent.streamForResult(query, params)
 
 | 字段 | 说明 |
 |------|------|
-| `totalPromptTokens` | 从会话开始到结束，**所有轮次** prompt tokens 的累计值 |
-| `totalCompletionTokens` | 从会话开始到结束，**所有轮次** completion tokens 的累计值 |
+| `totalPromptTokens` | 从会话开始到结束，**所有轮次** prompt tokens 的累计值（含上下文压缩摘要调用消耗） |
+| `totalCompletionTokens` | 从会话开始到结束，**所有轮次** completion tokens 的累计值（含上下文压缩摘要调用消耗） |
 
 累计值在 `AgentExecutionContext` 中维护，每轮 LLM 调用后通过 `recordTrace()` 累加到 Context，Complete 事件从 Context 读取。
 
 ### 非流式调用
 
-非流式调用（`call` / `callForResult`）不发射 Complete 事件，token 统计只能通过查询 `agentx_trace` 表获得：
+非流式调用不发射 Complete 事件，token 统计有两个来源：
+
+- `callForResult()` 返回的 `AgentResult.Completed` / `AgentResult.Failed` 直接携带 `totalPromptTokens`、`totalCompletionTokens`（口径与流式 Complete 一致，含压缩摘要消耗），以及 `conversationId`、`sessionId`；
+- `call()` 只返回回答文本，需要时查询 `agentx_trace` 或 `agentx_conversation`：
 
 ```sql
 SELECT SUM(prompt_tokens) as total_prompt,

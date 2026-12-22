@@ -48,8 +48,25 @@ public class SessionPersister {
     private final PauseStateStore stateStore;
     private final MemoryPersistor memoryPersistor;
     private final String agentKey;
+    /** 顶层智能体标识（ReactAgent.name），写入 agentx_conversation.agent_name；未知为 null。 */
+    private final String agentName;
     private final String parentSessionId;
     private final String parentToolCallId;
+
+    /**
+     * 兼容旧签名（不指定智能体标识，写入 NULL）。
+     */
+    public SessionPersister(boolean enableSession, boolean enableTrace,
+                            ConversationStore conversationStore,
+                            SessionMessageStore sessionMessageStore,
+                            TraceStore traceStore,
+                            PauseStateStore stateStore,
+                            MemoryPersistor memoryPersistor,
+                            String agentKey,
+                            String parentSessionId, String parentToolCallId) {
+        this(enableSession, enableTrace, conversationStore, sessionMessageStore, traceStore, stateStore,
+                memoryPersistor, agentKey, null, parentSessionId, parentToolCallId);
+    }
 
     public SessionPersister(boolean enableSession, boolean enableTrace,
                             ConversationStore conversationStore,
@@ -58,6 +75,7 @@ public class SessionPersister {
                             PauseStateStore stateStore,
                             MemoryPersistor memoryPersistor,
                             String agentKey,
+                            String agentName,
                             String parentSessionId, String parentToolCallId) {
         this.enableSession = enableSession;
         this.enableTrace = enableTrace;
@@ -67,6 +85,7 @@ public class SessionPersister {
         this.stateStore = stateStore;
         this.memoryPersistor = memoryPersistor;
         this.agentKey = agentKey != null ? agentKey : "master";
+        this.agentName = agentName;
         this.parentSessionId = parentSessionId;
         this.parentToolCallId = parentToolCallId;
     }
@@ -95,7 +114,7 @@ public class SessionPersister {
         String userId = params != null ? params.getUserId() : null;
 
         if (isMaster() && enableSession && conversationStore != null && conversationId != null) {
-            conversationStore.saveStart(conversationId, sessionId, userId, query);
+            conversationStore.saveStart(conversationId, sessionId, userId, query, agentName);
         }
 
         if (traceStore == null || !enableTrace || conversationId == null) return;
@@ -120,7 +139,7 @@ public class SessionPersister {
             String conversationId = state.getParams() != null ? state.getParams().getConversationId() : null;
             String userId = state.getParams() != null ? state.getParams().getUserId() : null;
             if (isMaster() && enableSession && conversationStore != null && conversationId != null) {
-                conversationStore.saveStart(conversationId, newSessionId, userId, resumeQuery);
+                conversationStore.saveStart(conversationId, newSessionId, userId, resumeQuery, agentName);
             }
             if (traceStore != null && enableTrace && conversationId != null) {
                 execCtx.setTraceManager(new TraceManager(traceStore, newSessionId, conversationId, userId,

@@ -21,10 +21,16 @@ public sealed interface AgentResult permits AgentResult.Completed, AgentResult.P
     /**
      * 执行完成。
      *
-     * @param answer 最终答案文本（不含思考内容）
-     * @param think  思考内容（reasoning_content 或 &lt;think/&gt; 标签内内容），无思考时为 null
+     * @param answer                最终答案文本（不含思考内容）
+     * @param think                 思考内容（reasoning_content 或 &lt;think/&gt; 标签内内容），无思考时为 null
+     * @param totalPromptTokens     本次调用累计输入 token（含上下文压缩的摘要调用消耗）
+     * @param totalCompletionTokens 本次调用累计输出 token（含上下文压缩的摘要调用消耗）
+     * @param conversationId        会话 ID，未传参时为 null
+     * @param sessionId             本次执行对应的 agentx_session 主键 ID，未启用会话存储时为 0
      */
-    record Completed(String answer, String think) implements AgentResult {
+    record Completed(String answer, String think,
+                     long totalPromptTokens, long totalCompletionTokens,
+                     String conversationId, long sessionId) implements AgentResult {
 
         /**
          * 便捷构造：无思考。
@@ -32,7 +38,17 @@ public sealed interface AgentResult permits AgentResult.Completed, AgentResult.P
          * @param answer 最终答案文本
          */
         public Completed(String answer) {
-            this(answer, null);
+            this(answer, null, 0, 0, null, 0);
+        }
+
+        /**
+         * 兼容构造：未携带 token 与会话标识（旧调用路径）。
+         *
+         * @param answer 最终答案文本
+         * @param think  思考内容
+         */
+        public Completed(String answer, String think) {
+            this(answer, think, 0, 0, null, 0);
         }
     }
 
@@ -47,10 +63,26 @@ public sealed interface AgentResult permits AgentResult.Completed, AgentResult.P
     /**
      * 执行失败（LLM 调用异常、重试耗尽等）。
      *
-     * @param error 错误信息
-     * @param code  错误码
+     * @param error                 错误信息
+     * @param code                  错误码
+     * @param totalPromptTokens     失败前已消耗的累计输入 token（并发拒绝等未进入执行的场景为 0）
+     * @param totalCompletionTokens 失败前已消耗的累计输出 token
+     * @param conversationId        会话 ID，未传参时为 null
+     * @param sessionId             本次执行对应的 agentx_session 主键 ID，未进入执行或未启用会话存储时为 0
      */
-    record Failed(String error, AgentErrorCode code) implements AgentResult {
+    record Failed(String error, AgentErrorCode code,
+                  long totalPromptTokens, long totalCompletionTokens,
+                  String conversationId, long sessionId) implements AgentResult {
+
+        /**
+         * 兼容构造：未消耗 token 的失败（并发拒绝等未进入执行的场景）。
+         *
+         * @param error 错误信息
+         * @param code  错误码
+         */
+        public Failed(String error, AgentErrorCode code) {
+            this(error, code, 0, 0, null, 0);
+        }
     }
 
     /**

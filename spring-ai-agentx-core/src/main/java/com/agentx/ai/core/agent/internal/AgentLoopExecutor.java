@@ -177,6 +177,7 @@ public class AgentLoopExecutor {
                 builder.conversationStore, builder.sessionMessageStore,
                 builder.traceStore, builder.stateStore, memoryPersistor,
                 builder.agentKey,
+                builder.agentName,
                 builder.parentSessionId, builder.parentToolCallId);
 
         // 消息构建器
@@ -212,6 +213,7 @@ public class AgentLoopExecutor {
         private boolean enableSession = true;
         private boolean enableTrace = true;
         private String agentKey = "master";
+        private String agentName;
         private String parentSessionId;
         private String parentToolCallId;
         private String askUserToolName;
@@ -327,6 +329,11 @@ public class AgentLoopExecutor {
             return this;
         }
 
+        public Builder agentName(String v) {
+            this.agentName = v;
+            return this;
+        }
+
         public Builder parentSessionId(String v) {
             this.parentSessionId = v;
             return this;
@@ -396,7 +403,8 @@ public class AgentLoopExecutor {
         if (taskManager != null && conversationId != null) {
             this.currentTask = taskManager.registerTask(conversationId, null);
             if (this.currentTask == null) {
-                return new AgentResult.Failed("该会话正在执行中，请稍后再试: " + conversationId, AgentErrorCode.CONCURRENT_EXECUTION);
+                return new AgentResult.Failed("该会话正在执行中，请稍后再试: " + conversationId,
+                        AgentErrorCode.CONCURRENT_EXECUTION, 0, 0, conversationId, 0);
             }
         }
         try {
@@ -472,7 +480,9 @@ public class AgentLoopExecutor {
             execCtx.markTerminal("error");
             sessionPersister.persistOnTerminal(execCtx, messages, SignalType.ON_ERROR);
             fireAfterCallOnce(execCtx, null, 0);
-            return new AgentResult.Failed(errorHolder[0], AgentErrorCode.LLM_CALL_FAILED);
+            return new AgentResult.Failed(errorHolder[0], AgentErrorCode.LLM_CALL_FAILED,
+                    execCtx.getTotalPromptTokens(), execCtx.getTotalCompletionTokens(),
+                    execCtx.getConversationId(), execCtx.getSessionId());
         }
         if (pauseHolder[0] != null) {
             execCtx.markTerminal("interrupted");
@@ -492,7 +502,9 @@ public class AgentLoopExecutor {
 
         return new AgentResult.Completed(
                 finalAnswer,
-                think.length() > 0 ? think.toString() : null);
+                think.length() > 0 ? think.toString() : null,
+                execCtx.getTotalPromptTokens(), execCtx.getTotalCompletionTokens(),
+                execCtx.getConversationId(), execCtx.getSessionId());
     }
 
     /**
@@ -526,7 +538,7 @@ public class AgentLoopExecutor {
             this.currentTask = taskManager.registerTask(conversationId, null);
             if (this.currentTask == null) {
                 return new AgentResult.Failed("该会话正在执行中，请稍后再试: " + conversationId,
-                        AgentErrorCode.CONCURRENT_EXECUTION);
+                        AgentErrorCode.CONCURRENT_EXECUTION, 0, 0, conversationId, state.getSessionId());
             }
         }
         try {
@@ -910,7 +922,7 @@ public class AgentLoopExecutor {
                         sessionPersister.persistOnTerminal(execCtx, messages, SignalType.ON_ERROR);
                         sink.tryEmitNext(new AgentStreamEvent.Error(
                                 AgentErrorCode.LLM_CALL_FAILED, "Agent 执行轮调度失败", err.getMessage()));
-                        sink.tryEmitNext(new AgentStreamEvent.Complete());
+                        sink.tryEmitNext(completeEvent(execCtx));
                         sink.tryEmitComplete();
                     });
             return Disposables.disposed();
@@ -1012,7 +1024,8 @@ public class AgentLoopExecutor {
                             () -> {
                                 execCtx.markTerminal("error");
                                 sessionPersister.persistOnTerminal(execCtx, messages, SignalType.ON_ERROR);
-                            });
+                            },
+                            () -> completeEvent(execCtx));
                     return Flux.empty();
                 })
                 .subscribe();
@@ -1051,7 +1064,8 @@ public class AgentLoopExecutor {
             contextCompactor.compactForced(
                     messages, execCtx.getQuery(),
                     conversationId, execCtx.getSessionId(), execCtx.getUserId(),
-                    execCtx.getTotalRounds(), execCtx.getTraceManager());
+                    execCtx.getTotalRounds(), execCtx.getTraceManager(),
+                    execCtx::accumulateTokens);
         } catch (ContextOverflowException e) {
             // 物理无解必须向上透出终止重试，不能当作普通压缩失败被吞掉
             throw e;
@@ -1073,17 +1087,28 @@ public class AgentLoopExecutor {
                 AgentErrorCode.CONTEXT_OVERFLOW,
                 "上下文物理超限：System 提示词或用户输入本身超过压缩预算，请精简提示词或更换更大窗口的模型",
                 e.getMessage()));
-        sink.tryEmitNext(new AgentStreamEvent.Complete());
+        sink.tryEmitNext(completeEvent(execCtx));
         sink.tryEmitComplete();
+    }
+
+    /**
+     * 终态 Complete 事件：携带账本累计值，保证异常终止路径不丢已消耗 token。
+     */
+    private AgentStreamEvent.Complete completeEvent(AgentRuntimeContext execCtx) {
+        return new AgentStreamEvent.Complete(
+                execCtx.getTotalPromptTokens(), execCtx.getTotalCompletionTokens(),
+                execCtx.getConversationId(), execCtx.getSessionId(), null);
     }
 
     private void processChunk(ChatResponse chunk, Sinks.Many<AgentStreamEvent> sink,
                               RoundState state, AgentRuntimeContext execCtx) {
-        if (chunk == null || chunk.getResult() == null || chunk.getResult().getOutput() == null) {
+        if (chunk == null) {
             return;
         }
 
-        // 捕获 token 用量和结束原因（流式响应通常在最后一个 chunk 中包含）
+        // 捕获 token 用量和结束原因（流式响应通常在最后一个 chunk 中包含）。
+        // usage 帧（stream_options include_usage）choices 为空、getResult() 为 null，
+        // 必须先捕获再判空，否则 usage 被静默丢弃导致整轮 token 记 0。
         if (chunk.getMetadata() != null && chunk.getMetadata().getUsage() != null) {
             var usage = chunk.getMetadata().getUsage();
             state.promptTokens = usage.getPromptTokens();
@@ -1094,7 +1119,10 @@ public class AgentLoopExecutor {
                 && !chunk.getMetadata().getModel().isEmpty()) {
             execCtx.setModelName(chunk.getMetadata().getModel());
         }
-        if (chunk.getResult() != null && chunk.getResult().getMetadata() != null) {
+        if (chunk.getResult() == null || chunk.getResult().getOutput() == null) {
+            return;
+        }
+        if (chunk.getResult().getMetadata() != null) {
             String reason = chunk.getResult().getMetadata().getFinishReason();
             if (reason != null && !reason.isEmpty()) {
                 state.finishReason = reason;
@@ -1312,14 +1340,17 @@ public class AgentLoopExecutor {
                 .chatResponse()
                 .publishOn(Schedulers.boundedElastic())
                 .doOnNext(chunk -> {
-                    String text = chunk.getResult().getOutput().getText();
-
-                    // 捕获 token 用量（最后一个 chunk 包含）
+                    // 捕获 token 用量（最后一个 chunk 包含）。usage 帧 choices 为空、getResult() 为 null，
+                    // 必须先捕获再判空，否则 usage 被丢且空帧会在取文本时 NPE。
                     if (chunk.getMetadata() != null && chunk.getMetadata().getUsage() != null) {
                         var usage = chunk.getMetadata().getUsage();
                         finalUsage[0] = usage.getPromptTokens();
                         finalUsage[1] = usage.getCompletionTokens();
                     }
+                    if (chunk.getResult() == null || chunk.getResult().getOutput() == null) {
+                        return;
+                    }
+                    String text = chunk.getResult().getOutput().getText();
 
                     if (thinkingMode == ThinkingMode.REASONING_CONTENT) {
                         String reasoning = thinkingModeProcessor.extractReasoningContent(chunk.getResult().getOutput());
@@ -1377,7 +1408,8 @@ public class AgentLoopExecutor {
                             () -> {
                                 execCtx.markTerminal("error");
                                 sessionPersister.persistOnTerminal(execCtx, messages, SignalType.ON_ERROR);
-                            });
+                            },
+                            () -> completeEvent(execCtx));
                 })
                 .subscribe();
 

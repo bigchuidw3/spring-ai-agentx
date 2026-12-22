@@ -7,7 +7,7 @@
     <parent>
         <groupId>com.agentx.ai</groupId>
         <artifactId>spring-ai-agentx</artifactId>
-        <version>1.0.2-M1</version>
+        <version>1.0.2-M2</version>
     </parent>
 
     <artifactId>spring-ai-agentx-samples</artifactId>
@@ -15,7 +15,7 @@
     <description>基于 Spring AI 的智能体开发框架示例应用</description>
 
     <properties>
-        <spring-ai.version>1.1.0</spring-ai.version>
+        <spring-ai.version>1.1.8</spring-ai.version>
     </properties>
 
     <dependencies>

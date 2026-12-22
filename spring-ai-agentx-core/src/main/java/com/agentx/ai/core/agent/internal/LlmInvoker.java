@@ -23,6 +23,7 @@ import reactor.core.scheduler.Schedulers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * LLM 调用器 — 负责同步 LLM 调用（含重试）和 ChatClient 每轮构建。
@@ -111,12 +112,14 @@ public class LlmInvoker {
      * @param logLabel            日志标识（如 "LLM stream error"）
      * @param onTerminalFailure   最终失败时（重试耗尽）的回调，在 sink.tryEmitComplete() 之前执行，
      *                            供调用方做终态落库（避免 doFinally 时序竞态）
+     * @param completeEvent       最终失败时发射的 Complete 事件，携带调用方累计的 token 用量
      * @return Flux.empty() 供 onErrorResume 使用
      */
     public Flux<ChatResponse> handleStreamError(Throwable err, int retryAttempt,
                                                 Sinks.Many<AgentStreamEvent> sink,
                                                 Runnable retryAction, String logLabel,
-                                                Runnable onTerminalFailure) {
+                                                Runnable onTerminalFailure,
+                                                Supplier<AgentStreamEvent.Complete> completeEvent) {
         if (retryAttempt < maxRetries) {
             String apiDetail = extractHttpResponseBody(err);
             log.warn("{} (attempt {}/{}), retrying in {}ms: {}{}",
@@ -142,7 +145,7 @@ public class LlmInvoker {
             String failMsg = "LLM 调用失败（已重试 " + maxRetries + " 次）";
             sink.tryEmitNext(new AgentStreamEvent.Error(
                     AgentErrorCode.LLM_CALL_FAILED, failMsg, err.getMessage()));
-            sink.tryEmitNext(new AgentStreamEvent.Complete());
+            sink.tryEmitNext(completeEvent != null ? completeEvent.get() : new AgentStreamEvent.Complete());
             sink.tryEmitComplete();
         }
         return Flux.empty();

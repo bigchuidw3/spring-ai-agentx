@@ -27,6 +27,7 @@ public class ConversationStore {
                 conversation_id  VARCHAR(100) NOT NULL  COMMENT '会话窗口ID',
                 session_id       VARCHAR(100) NOT NULL  COMMENT '本次调用ID',
                 user_id          VARCHAR(100) DEFAULT NULL COMMENT '用户ID',
+                agent_name       VARCHAR(100) DEFAULT NULL COMMENT '智能体标识（ReactAgent.name；存量数据为 NULL）',
                 question         LONGTEXT     NOT NULL  COMMENT '用户提问',
                 status           VARCHAR(20)  DEFAULT 'running' COMMENT '执行状态: running/completed/interrupted/error',
                 created_at       TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
@@ -55,9 +56,18 @@ public class ConversationStore {
             CREATE INDEX idx_conv_created ON agentx_conversation (created_at)
             """;
 
+    private static final String CREATE_IDX_AGENT_SQL = """
+            CREATE INDEX idx_conv_agent ON agentx_conversation (agent_name, conversation_id)
+            """;
+
+    private static final String ALTER_ADD_AGENT_NAME_SQL = """
+            ALTER TABLE agentx_conversation
+            ADD COLUMN agent_name VARCHAR(100) DEFAULT NULL COMMENT '智能体标识（ReactAgent.name；存量数据为 NULL）' AFTER user_id
+            """;
+
     private static final String INSERT_SQL = """
-            INSERT INTO agentx_conversation (id, conversation_id, session_id, user_id, question, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'running', CURRENT_TIMESTAMP(3))
+            INSERT INTO agentx_conversation (id, conversation_id, session_id, user_id, agent_name, question, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'running', CURRENT_TIMESTAMP(3))
             """;
 
     private static final String UPDATE_TERMINAL_SQL = """
@@ -108,6 +118,17 @@ public class ConversationStore {
                     } catch (Exception e) {
                         log.debug("Index creation skipped: {}", e.getMessage());
                     }
+                    // 迁移：补齐 agent_name 列与索引（存量数据保持 NULL）
+                    try {
+                        jdbcTemplate.execute(ALTER_ADD_AGENT_NAME_SQL);
+                    } catch (Exception e) {
+                        log.debug("agent_name column add skipped (may exist): {}", e.getMessage());
+                    }
+                    try {
+                        jdbcTemplate.execute(CREATE_IDX_AGENT_SQL);
+                    } catch (Exception e) {
+                        log.debug("Index idx_conv_agent skipped: {}", e.getMessage());
+                    }
                     initialized = true;
                     log.info("agentx_conversation table initialized");
                 }
@@ -117,15 +138,38 @@ public class ConversationStore {
 
     /**
      * 开局保存：调用开始时写入一行，status='running'。
+     *
+     * @param agentName 智能体标识（ReactAgent.name），未知传 null
      */
-    public void saveStart(String conversationId, long sessionId, String userId, String question) {
+    public void saveStart(String conversationId, long sessionId, String userId, String question, String agentName) {
         if (conversationId == null || question == null) {
             return;
         }
         ensureInitialized();
+        String normalizedAgent = normalizeAgentName(agentName);
         jdbcTemplate.update(INSERT_SQL,
-                IdWorker.getId(), conversationId, String.valueOf(sessionId), userId, question);
-        log.debug("Saved conversation start: conversationId={}, sessionId={}", conversationId, sessionId);
+                IdWorker.getId(), conversationId, String.valueOf(sessionId), userId, normalizedAgent, question);
+        log.debug("Saved conversation start: conversationId={}, sessionId={}, agentName={}",
+                conversationId, sessionId, normalizedAgent);
+    }
+
+    /** 列宽 agent_name VARCHAR(100)：空白视为未设置（NULL），超长截断，避免写入失败拖垮整次调用。 */
+    private static String normalizeAgentName(String agentName) {
+        if (agentName == null) {
+            return null;
+        }
+        String trimmed = agentName.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return trimmed.length() > 100 ? trimmed.substring(0, 100) : trimmed;
+    }
+
+    /**
+     * 开局保存（不带智能体标识，等价于 agentName=null）。
+     */
+    public void saveStart(String conversationId, long sessionId, String userId, String question) {
+        saveStart(conversationId, sessionId, userId, question, null);
     }
 
     /**
